@@ -253,8 +253,14 @@ def test_backends_filters_by_availability(sidecar, monkeypatch):
         body = client.get("/backends").json()
     present = {b["backend"]: b["present"] for b in body["available"]}
     assert present == {"api": False, "cli": False, "openai": False}
-    # Each backend carries a curated (non-empty) model menu regardless of presence.
-    assert all(b["models"] for b in body["available"])
+    # Each backend carries a non-empty model menu regardless of presence, and (post #63) every entry
+    # is a PRICED dict {id, input_per_mtok, output_per_mtok} — not a bare string. Absent backends
+    # don't hit the network; they list their curated fallback ids.
+    for b in body["available"]:
+        assert b["models"]
+        for m in b["models"]:
+            assert set(m) >= {"id", "input_per_mtok", "output_per_mtok"}
+            assert isinstance(m["id"], str) and m["id"]
 
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
     with _client_with(llm) as client:
@@ -262,6 +268,37 @@ def test_backends_filters_by_availability(sidecar, monkeypatch):
     present = {b["backend"]: b["present"] for b in body["available"]}
     assert present["api"] is True
     assert present["cli"] is False
+
+
+def test_backends_absent_backend_does_not_fetch_live_list(sidecar, monkeypatch):
+    """#63: an ABSENT backend must NOT trigger a provider models.list() — the network is only worth
+    hitting for a backend that can actually serve. We assert list_models is never called for the
+    absent openai backend (no OPENAI_API_KEY), and its menu is the priced curated fallback."""
+    from rageval import llm as _llm
+
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setattr(_llm.shutil, "which", lambda _n: None)  # cli absent too
+
+    called: list[str] = []
+    real_list = _llm.list_models
+
+    def spy(backend, settings=_llm.SETTINGS):
+        called.append(backend)
+        return real_list(backend, settings)
+
+    monkeypatch.setattr(_llm, "list_models", spy)
+
+    llm = ScriptedLLM([_final("x")])
+    with _client_with(llm) as client:
+        body = client.get("/backends").json()
+    # No present backend → list_models is never invoked (all menus come from the curated fallback).
+    assert called == []
+    openai_menu = next(b for b in body["available"] if b["backend"] == "openai")["models"]
+    ids = {m["id"] for m in openai_menu}
+    assert "gpt-4o" in ids  # curated fallback, and priced
+    gpt4o = next(m for m in openai_menu if m["id"] == "gpt-4o")
+    assert gpt4o["input_per_mtok"] == 2.50
 
 
 def test_config_valid_switch_rebuilds_only_llm(sidecar, monkeypatch):

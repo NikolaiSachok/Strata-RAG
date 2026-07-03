@@ -117,3 +117,106 @@ def test_get_llm_builds_openai_backend(fake_openai, monkeypatch):
     backend = get_llm(settings)
     assert isinstance(backend, OpenAIBackend)
     assert backend.name == "openai"
+
+
+# --- list_models (#63): live provider catalog, filtered/sorted, cached, with a curated fallback ---
+
+@pytest.fixture(autouse=True)
+def _clear_model_cache():
+    """list_models caches per-PROCESS; reset it around every test so cases don't leak state."""
+    llm_mod._MODEL_CACHE.clear()
+    yield
+    llm_mod._MODEL_CACHE.clear()
+
+
+class _Model:
+    def __init__(self, id):
+        self.id = id
+
+
+def _fake_openai_models(ids, calls):
+    """A fake `openai` module whose OpenAI(...).models.list() returns ._Model objects, counting
+    calls so a cache test can prove the network is hit at most once."""
+    def OpenAI(base_url=None):
+        def _list():
+            calls.append(1)
+            return [_Model(i) for i in ids]
+        return types.SimpleNamespace(models=types.SimpleNamespace(list=_list))
+    return types.SimpleNamespace(OpenAI=OpenAI)
+
+
+def test_list_models_openai_filters_and_sorts_newest_first(monkeypatch):
+    calls: list = []
+    ids = [
+        "gpt-4o", "gpt-5.4-mini", "gpt-5", "text-embedding-3-small", "whisper-1",
+        "gpt-image-1", "gpt-4o-realtime-preview", "omni-moderation-latest",
+        "dall-e-3", "gpt-4o-search-preview", "davinci-002", "gpt-3.5-turbo-instruct",
+        "gpt-5-codex", "tts-1",
+    ]
+    monkeypatch.setattr(llm_mod, "openai", _fake_openai_models(ids, calls))
+    out = llm_mod.list_models("openai")
+    # Non-chat ids are dropped; chat ids survive.
+    assert set(out) == {"gpt-5.4-mini", "gpt-5", "gpt-4o", "davinci-002"}
+    # Reverse sort groups newer families first (gpt-5.x before gpt-4.x).
+    assert out.index("gpt-5.4-mini") < out.index("gpt-4o")
+    assert out.index("gpt-5") < out.index("gpt-4o")
+
+
+def test_list_models_caches_after_first_success(monkeypatch):
+    calls: list = []
+    monkeypatch.setattr(llm_mod, "openai", _fake_openai_models(["gpt-5", "gpt-4o"], calls))
+    first = llm_mod.list_models("openai")
+    second = llm_mod.list_models("openai")
+    assert first == second
+    assert len(calls) == 1  # the second call is served from the per-process cache, no re-fetch
+
+
+def test_list_models_falls_back_to_curated_on_error(monkeypatch):
+    def OpenAI(base_url=None):
+        def _list():
+            raise RuntimeError("network down")
+        return types.SimpleNamespace(models=types.SimpleNamespace(list=_list))
+
+    monkeypatch.setattr(llm_mod, "openai", types.SimpleNamespace(OpenAI=OpenAI))
+    out = llm_mod.list_models("openai")
+    assert out == llm_mod.CURATED_MODELS["openai"]  # curated fallback, never raises
+    # A failed fetch is NOT cached, so a later SUCCESS is picked up (retry once a key/endpoint works).
+    calls: list = []
+    monkeypatch.setattr(llm_mod, "openai", _fake_openai_models(["gpt-5"], calls))
+    out2 = llm_mod.list_models("openai")
+    assert out2 == ["gpt-5"]
+    assert len(calls) == 1
+
+
+def test_list_models_empty_result_is_treated_as_failure(monkeypatch):
+    calls: list = []
+    monkeypatch.setattr(llm_mod, "openai", _fake_openai_models([], calls))
+    out = llm_mod.list_models("openai")
+    assert out == llm_mod.CURATED_MODELS["openai"]  # empty live list → curated fallback
+
+
+def test_list_models_missing_sdk_falls_back(monkeypatch):
+    monkeypatch.setattr(llm_mod, "openai", None)
+    assert llm_mod.list_models("openai") == llm_mod.CURATED_MODELS["openai"]
+
+
+def test_list_models_cli_returns_curated_without_a_call(monkeypatch):
+    # The CLI is a subprocess backend — no SDK list. Even with the openai SDK set to something that
+    # WOULD raise if touched, the cli path must return curated without calling it.
+    def OpenAI(base_url=None):
+        raise AssertionError("cli path must not touch the openai SDK")
+
+    monkeypatch.setattr(llm_mod, "openai", types.SimpleNamespace(OpenAI=OpenAI))
+    assert llm_mod.list_models("cli") == llm_mod.CURATED_MODELS["cli"]
+
+
+def test_list_models_anthropic_returns_ids(monkeypatch):
+    def Anthropic():
+        return types.SimpleNamespace(
+            models=types.SimpleNamespace(
+                list=lambda: [_Model("claude-opus-4-8"), _Model("claude-sonnet-4-5")]
+            )
+        )
+
+    monkeypatch.setattr(llm_mod, "anthropic", types.SimpleNamespace(Anthropic=Anthropic))
+    assert llm_mod.list_models("api") == ["claude-opus-4-8", "claude-sonnet-4-5"]

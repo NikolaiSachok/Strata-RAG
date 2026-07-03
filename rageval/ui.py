@@ -398,17 +398,54 @@ def shape_session_total(total: dict[str, Any]) -> str:
     )
 
 
+def _normalize_model_entry(m: Any) -> dict[str, Any]:
+    """Coerce one ``/backends`` model entry into the priced dict shape ``{id, input_per_mtok,
+    output_per_mtok}`` (#63), tolerating BOTH the new dict shape AND the old bare-string shape.
+
+    An older server (or a hand-rolled client) may still send ``models: ["gpt-4o", ...]``; we treat
+    a plain string as an unpriced id so the selector keeps working (degrade gracefully, never
+    KeyError). A malformed/None entry becomes an empty-id unpriced row rather than crashing."""
+    if isinstance(m, dict):
+        return {
+            "id": m.get("id", ""),
+            "input_per_mtok": m.get("input_per_mtok"),
+            "output_per_mtok": m.get("output_per_mtok"),
+        }
+    if isinstance(m, str):
+        return {"id": m, "input_per_mtok": None, "output_per_mtok": None}
+    return {"id": "", "input_per_mtok": None, "output_per_mtok": None}
+
+
+def format_model_option(m: dict[str, Any]) -> str:
+    """Human label for one model dropdown option (#63): ``<id> — ~$<in>/$<out> /Mtok`` when priced,
+    else ``<id> — price n/a``.
+
+    Pure so the selectbox's ``format_func`` is unit-tested without Streamlit. The dropdown DISPLAYS
+    this label but the selected VALUE stays the bare ``id`` (the label→value split keeps the price a
+    pure display concern — /config only ever receives the model id)."""
+    mid = m.get("id", "")
+    in_p, out_p = m.get("input_per_mtok"), m.get("output_per_mtok")
+    if in_p is None or out_p is None:
+        return f"{mid} — price n/a"
+    return f"{mid} — ~${in_p:g}/${out_p:g} /Mtok"
+
+
 def shape_backends(data: dict[str, Any] | None) -> dict[str, Any]:
-    """View model for the runtime backend/model selector (issue #58).
+    """View model for the runtime backend/model selector (issue #58, #63).
 
     Reads ``/backends`` into: the list of PRESENT backend names (the only ones worth offering), a
-    ``models`` map (backend → curated model list to seed the picker), and the ACTIVE {backend,
-    model}. Tolerant of a missing/None body (e.g. an older server without /backends) → an empty
-    selector the UI simply hides."""
+    ``models`` map (backend → list of priced model dicts ``{id, input_per_mtok, output_per_mtok}``
+    to seed + label the picker), and the ACTIVE {backend, model}. Tolerant of a missing/None body
+    (an older server without /backends) → an empty selector the UI hides, AND of the OLD ``models:
+    [str]`` shape (each string is normalized to an unpriced entry) so a newer UI still renders an
+    older server's response."""
     d = data or {}
     available = d.get("available") or []
     present = [b.get("backend") for b in available if b.get("present")]
-    models = {b.get("backend"): list(b.get("models") or []) for b in available}
+    models = {
+        b.get("backend"): [_normalize_model_entry(m) for m in (b.get("models") or [])]
+        for b in available
+    }
     active = d.get("active") or {}
     return {
         "present": present,
@@ -553,10 +590,21 @@ def main() -> None:  # pragma: no cover — Streamlit glue, exercised manually, 
             idx = present.index(active_backend) if active_backend in present else 0
             chosen_backend = st.selectbox("Backend", present, index=idx)
             models = backends_view["models"].get(chosen_backend, [])
-            # Curated dropdown + a free-text override so a newer/renamed id still works.
-            picked = st.selectbox("Model (curated)", models or ["(none)"], index=0)
+            # Live/curated dropdown + a free-text override so a newer/renamed id still works. Each
+            # option is the priced model DICT; the selectbox renders its price label via format_func
+            # but the selected VALUE stays the dict (we pull its bare `id` for /config — the price is
+            # display-only and must never reach the API).
+            ids = [m["id"] for m in models if m.get("id")]
+            if ids:
+                picked = st.selectbox(
+                    "Model", [m for m in models if m.get("id")],
+                    index=0, format_func=format_model_option,
+                )
+                picked_id = picked["id"]
+            else:
+                picked_id = ""
             override = st.text_input("…or model override (free text)", value="")
-            model = override.strip() or (picked if picked != "(none)" else "")
+            model = override.strip() or picked_id
             if st.button("Apply backend/model") and model:
                 try:
                     result = call_post_json(

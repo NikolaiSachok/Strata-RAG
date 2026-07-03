@@ -429,12 +429,18 @@ def test_shape_session_total_na_when_unknown():
 # Backend selector shaping (#58)
 # ===========================================================================
 
+# The NEW (#63) /backends shape: each `models` entry is a priced dict {id, input_per_mtok,
+# output_per_mtok}, and the live list can surface gpt-5.x for a present backend.
 BACKENDS_BODY = {
     "active": {"backend": "cli", "model": "claude-opus-4-8"},
     "available": [
-        {"backend": "api", "present": False, "models": ["claude-opus-4-8"]},
-        {"backend": "cli", "present": True, "models": ["claude-opus-4-8", "claude-sonnet-4-5"]},
-        {"backend": "openai", "present": False, "models": ["gpt-4o"]},
+        {"backend": "api", "present": False,
+         "models": [{"id": "claude-opus-4-8", "input_per_mtok": 15.0, "output_per_mtok": 75.0}]},
+        {"backend": "cli", "present": True,
+         "models": [{"id": "claude-opus-4-8", "input_per_mtok": 15.0, "output_per_mtok": 75.0},
+                    {"id": "claude-sonnet-4-5", "input_per_mtok": 3.0, "output_per_mtok": 15.0}]},
+        {"backend": "openai", "present": False,
+         "models": [{"id": "gpt-4o", "input_per_mtok": 2.5, "output_per_mtok": 10.0}]},
     ],
 }
 
@@ -442,7 +448,10 @@ BACKENDS_BODY = {
 def test_shape_backends_filters_present():
     b = ui.shape_backends(BACKENDS_BODY)
     assert b["present"] == ["cli"]
-    assert b["models"]["cli"] == ["claude-opus-4-8", "claude-sonnet-4-5"]
+    cli_ids = [m["id"] for m in b["models"]["cli"]]
+    assert cli_ids == ["claude-opus-4-8", "claude-sonnet-4-5"]
+    # Prices are preserved on the entries (so the picker can label them).
+    assert b["models"]["cli"][0]["input_per_mtok"] == 15.0
     assert b["active_backend"] == "cli"
     assert b["active_model"] == "claude-opus-4-8"
 
@@ -451,6 +460,32 @@ def test_shape_backends_tolerates_none():
     b = ui.shape_backends(None)
     assert b["present"] == []
     assert b["active_backend"] is None
+
+
+def test_shape_backends_tolerates_old_string_shape():
+    """#63 back-compat: a newer UI must still render an OLDER server's `models: [str]` response —
+    each bare string is normalized to an unpriced entry {id, None, None}, never a KeyError."""
+    old_body = {
+        "active": {"backend": "cli", "model": "claude-opus-4-8"},
+        "available": [
+            {"backend": "cli", "present": True,
+             "models": ["claude-opus-4-8", "claude-sonnet-4-5"]},
+        ],
+    }
+    b = ui.shape_backends(old_body)
+    entries = b["models"]["cli"]
+    assert [m["id"] for m in entries] == ["claude-opus-4-8", "claude-sonnet-4-5"]
+    assert all(m["input_per_mtok"] is None and m["output_per_mtok"] is None for m in entries)
+    # And the label helper degrades to "price n/a" for those unpriced entries.
+    assert ui.format_model_option(entries[0]) == "claude-opus-4-8 — price n/a"
+
+
+def test_format_model_option_priced_and_na():
+    priced = ui.format_model_option(
+        {"id": "gpt-5.4-mini", "input_per_mtok": 0.25, "output_per_mtok": 2.0})
+    assert priced == "gpt-5.4-mini — ~$0.25/$2 /Mtok"
+    na = ui.format_model_option({"id": "some-model", "input_per_mtok": None, "output_per_mtok": None})
+    assert na == "some-model — price n/a"
 
 
 def test_call_get_json_returns_none_on_failure():

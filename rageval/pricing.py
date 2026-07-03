@@ -33,6 +33,12 @@ import os
 # module docstring. Matched by PREFIX (see `estimate_cost`) so a dated id like
 # `claude-opus-4-8-20260501` or `gpt-5.4-mini-2026-03-17` resolves to its family's row without a
 # table entry per snapshot date. Keep the ids GENERIC (public provider names only).
+#
+# NOTE on the gpt-5.x rows: those figures are BEST-EFFORT ESTIMATES to verify against the live
+# provider price sheet — the live model list (llm.list_models, #63) can now surface ids we haven't
+# hand-priced, so we seed plausible rows here and let RAGEVAL_PRICE_OVERRIDES correct any that drift.
+# Longest-prefix wins (see `_lookup`), so `gpt-5.4-mini` correctly beats both `gpt-5.4` and `gpt-5`;
+# order below is for readability only, not correctness.
 PRICES: dict[str, tuple[float, float]] = {
     # --- Anthropic Claude (USD / Mtok) ---
     "claude-opus-4": (15.0, 75.0),
@@ -43,6 +49,13 @@ PRICES: dict[str, tuple[float, float]] = {
     "claude-3-opus": (15.0, 75.0),
     "claude-3-haiku": (0.25, 1.25),
     # --- OpenAI GPT (USD / Mtok) ---
+    # gpt-5.x figures are ESTIMATES — verify against the provider price sheet (see note above).
+    "gpt-5.4-mini": (0.25, 2.0),
+    "gpt-5.4-nano": (0.05, 0.40),
+    "gpt-5.4": (1.25, 10.0),
+    "gpt-5-mini": (0.25, 2.0),
+    "gpt-5-nano": (0.05, 0.40),
+    "gpt-5": (1.25, 10.0),
     "gpt-4o-mini": (0.15, 0.60),
     "gpt-4o": (2.50, 10.0),
     "gpt-4-turbo": (10.0, 30.0),
@@ -104,3 +117,13 @@ def estimate_cost(model: str, input_tokens: int, output_tokens: int) -> float | 
         return None
     in_per_mtok, out_per_mtok = price
     return (input_tokens / 1_000_000) * in_per_mtok + (output_tokens / 1_000_000) * out_per_mtok
+
+
+def price_for(model: str) -> tuple[float, float] | None:
+    """Return the (input_per_mtok, output_per_mtok) price pair for a model id, or None if unpriced.
+
+    The public accessor over `_lookup` (same longest-prefix + override rules). Callers that want to
+    LABEL a model with its price — e.g. the /backends model menu (#63), which annotates each live
+    model id with its per-Mtok rates — use this instead of estimate_cost (which needs token counts).
+    None means 'we can't price this id' so the UI can say so rather than imply free."""
+    return _lookup(model)
