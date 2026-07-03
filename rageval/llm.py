@@ -1,26 +1,35 @@
-"""The LLM backend — one interface, two implementations.
+"""The LLM backend — one interface, three implementations.
 
 WHY this matters for RAG: the "G" (generation) and the eval judge both need to
-call a language model. We want that call to work in two situations:
+call a language model. We want that call to work across situations:
 
   * API backend — you have an ANTHROPIC_API_KEY. Uses the official `anthropic`
     SDK over HTTPS. Costs API credits.
   * CLI backend — you have the local `claude` CLI (Claude Code) signed in with a
     Claude.ai subscription. We shell out to `claude -p --output-format json`,
     which uses your subscription and spends NO API credits.
+  * OpenAI backend — any OpenAI-COMPATIBLE chat API (`openai` SDK). Point it at
+    OpenAI, or via RAGEVAL_OPENAI_BASE_URL at Azure OpenAI / OpenRouter / DeepSeek /
+    a Gemini compat proxy / a local Ollama or vLLM server. This exists to prove the
+    engine is **provider-portable**: the agent's tool protocol is plain TEXT (the
+    model emits JSON actions we parse), not vendor function-calling, so it runs on
+    any capable instruction-following model.
 
-This is the same dual-backend pattern as the sibling `promosite` subproject, kept
-deliberately small here. Both backends expose ONE method:
+All backends expose ONE method:
 
     complete(system: str, prompt: str) -> str
 
 so generate.py and eval.py never need to know which one is active.
 
 Backend selection (priority):
-  1. RAGEVAL_LLM_BACKEND=api|cli   (explicit override)
-  2. ANTHROPIC_API_KEY present     → api
-  3. `claude` on PATH              → cli
-  4. otherwise                     → a clear error
+  1. RAGEVAL_LLM_BACKEND=api|cli|openai   (explicit override)
+  2. ANTHROPIC_API_KEY present            → api
+  3. `claude` on PATH                     → cli
+  4. otherwise                            → a clear error
+
+`openai` is **opt-in via the explicit override only** — never auto-selected, because
+OPENAI_API_KEY is commonly present for the *embeddings* backend and would otherwise
+hijack generation. Set RAGEVAL_MODEL to the chosen provider's model id (e.g. gpt-4o).
 """
 
 from __future__ import annotations
@@ -37,6 +46,11 @@ try:
     import anthropic  # only needed for the API backend
 except ImportError:  # pragma: no cover - import guard
     anthropic = None
+
+try:
+    import openai  # only needed for the OpenAI-compatible backend
+except ImportError:  # pragma: no cover - import guard
+    openai = None
 
 
 class LLMError(RuntimeError):
@@ -61,11 +75,16 @@ def resolve_backend(settings: Settings = SETTINGS) -> str:
     """Decide which backend to use. Returns 'api' or 'cli'. Raises LLMError if no
     credential path is available — surfaced to the user with a fix-it message."""
     override = settings.llm_backend
-    if override in ("api", "cli"):
+    if override in ("api", "cli", "openai"):
         if override == "api" and not os.environ.get("ANTHROPIC_API_KEY"):
             raise LLMError("RAGEVAL_LLM_BACKEND=api but ANTHROPIC_API_KEY is not set.")
         if override == "cli" and not shutil.which("claude"):
             raise LLMError("RAGEVAL_LLM_BACKEND=cli but the `claude` CLI is not on PATH.")
+        if override == "openai" and not os.environ.get("OPENAI_API_KEY"):
+            raise LLMError(
+                "RAGEVAL_LLM_BACKEND=openai but OPENAI_API_KEY is not set. (For a local/keyless "
+                "OpenAI-compatible server, set OPENAI_API_KEY to any placeholder + RAGEVAL_OPENAI_BASE_URL.)"
+            )
         return override
     if os.environ.get("ANTHROPIC_API_KEY"):
         return "api"
@@ -86,6 +105,7 @@ def backend_status(settings: Settings = SETTINGS) -> dict:
     return {
         "active_backend": active,
         "anthropic_api_key": bool(os.environ.get("ANTHROPIC_API_KEY")),
+        "openai_api_key": bool(os.environ.get("OPENAI_API_KEY")),
         "claude_cli": shutil.which("claude") is not None,
         "model": settings.model,
     }
@@ -120,6 +140,49 @@ class ApiBackend:
         # A response is a list of content blocks; collect the text ones.
         parts = [b.text for b in resp.content if getattr(b, "type", None) == "text"]
         return "\n".join(parts).strip()
+
+
+class OpenAIBackend:
+    """Calls any OpenAI-COMPATIBLE chat API via the `openai` SDK. Needs OPENAI_API_KEY.
+
+    PORTABILITY backend. Point it at OpenAI itself, or — via `RAGEVAL_OPENAI_BASE_URL` — at any
+    OpenAI-compatible endpoint (Azure OpenAI, OpenRouter, DeepSeek, a Gemini compat proxy, or a
+    local Ollama / vLLM server), with `RAGEVAL_MODEL` set to that provider's model id. It works on
+    any capable model because the agent's tool protocol is plain TEXT (the model emits JSON actions
+    we parse), not vendor-specific function-calling.
+
+    Note the contrast with the CLI backend: there is NO agent scaffolding to strip here. A raw chat
+    API carries only what we send — our system prompt + the user message — which is the clean,
+    self-contained case the CLI's `--append-system-prompt` workaround exists to emulate.
+    """
+
+    name = "openai"
+
+    def __init__(self, model: str):
+        if openai is None:
+            raise LLMError('The "openai" package is not installed. Run: pip install "strata-rag[openai]"')
+        # The SDK reads OPENAI_API_KEY from the environment. We also honour a RAGEVAL-namespaced
+        # base URL so pointing at an OpenAI-compatible endpoint is a one-variable change.
+        base_url = os.environ.get("RAGEVAL_OPENAI_BASE_URL", "").strip() or None
+        self.client = openai.OpenAI(base_url=base_url) if base_url else openai.OpenAI()
+        self.model = model
+
+    def complete(self, system: str, prompt: str, max_tokens: int = 1024) -> str:
+        # Standard chat-completions shape: a system message + a user message. (Reasoning models such
+        # as o1/o3 that reject a system role or the `max_tokens` param are out of scope here.)
+        try:
+            resp = self.client.chat.completions.create(
+                model=self.model,
+                max_tokens=max_tokens,
+                messages=[
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": prompt},
+                ],
+            )
+        except Exception as e:  # noqa: BLE001 - normalise to one error type
+            raise LLMError(f"OpenAI API call failed: {e}") from e
+        content = resp.choices[0].message.content if resp.choices else None
+        return (content or "").strip()
 
 
 class CliBackend:
@@ -188,4 +251,6 @@ def get_llm(settings: Settings = SETTINGS) -> LLMBackend:
     backend = resolve_backend(settings)
     if backend == "api":
         return ApiBackend(settings.model)
+    if backend == "openai":
+        return OpenAIBackend(settings.model)
     return CliBackend(settings.model)

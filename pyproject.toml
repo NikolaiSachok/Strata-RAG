@@ -30,7 +30,7 @@ dependencies = [
 
 [project.optional-dependencies]
 # Local-embedding default needs nothing extra. These extras are opt-in:
-openai = ["openai>=2.0,<3.0"]          # for RAGEVAL_EMBEDDINGS=openai
+openai = ["openai>=2.0,<3.0"]          # for RAGEVAL_EMBEDDINGS=openai AND RAGEVAL_LLM_BACKEND=openai
 # Optional NER PII-detection backend (RAGEVAL_PII_BACKEND=presidio). The lightweight regex
 # detector is the DEFAULT and needs NOTHING here. A spaCy model is downloaded SEPARATELY (NOT
 # bundled): `python -m spacy download en_core_web_sm` (en_core_web_lg for production accuracy).
