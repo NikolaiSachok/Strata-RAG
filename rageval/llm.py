@@ -122,12 +122,41 @@ class ApiBackend:
         return "\n".join(parts).strip()
 
 
+# Built-in agent tools we DENY on every call (see CliBackend for why). Denying a tool drops its
+# schema from the request; an unknown/renamed name only emits a harmless stderr warning (verified),
+# so this list is safe to keep broad and needs no per-version maintenance.
+_CLI_DISABLED_TOOLS = (
+    "Bash", "Read", "Edit", "Write", "MultiEdit", "Glob", "Grep", "WebFetch", "WebSearch",
+    "Task", "Agent", "TodoWrite", "NotebookEdit", "BashOutput", "KillBash", "SlashCommand",
+    "ExitPlanMode", "Skill",
+)
+
+
 class CliBackend:
     """Shells out to the local `claude` CLI in headless print mode. Uses the user's
     Claude.ai subscription — no API credits. Text-only.
 
     `claude -p --output-format json` returns a JSON object whose `result` field holds
     the model's text. We parse that out.
+
+    FRUGAL INVOCATION. `claude -p` is a full Claude Code *agent* session, not a bare completion:
+    by default each call ships the default agent system prompt, skills/hooks, every configured MCP
+    server, AND all built-in tool schemas — tens of thousands of input tokens of overhead, on EVERY
+    call, billed to the subscription. We strip the parts a RAG completion doesn't need:
+      * `--disallowedTools …`   drop the built-in tool schemas (~14.5k tokens/call) — the big win.
+      * `--strict-mcp-config`   with no `--mcp-config` → ignore all MCP servers.
+      * `--setting-sources ""`  load no user/project/local settings (no skills/hooks). Small token
+                                effect, but keeps corpus-irrelevant config out of the prompt.
+      * `--no-session-persistence`  don't write a transcript per call to ~/.claude/projects.
+      * the prompt is passed on STDIN so the variadic `--disallowedTools` can't consume it.
+
+    CAUTION — do NOT use `--system-prompt` (replace) here. The agent's tool protocol is *text-based*
+    (the model emits a JSON action naming semantic_search/query_metadata; the loop parses it). That
+    behaviour relies on the default agent scaffolding, so we APPEND our system prompt. Replacing it
+    (plus dropping tool schemas) made the model treat those as missing external/MCP tools and REFUSE
+    to answer — tokens fell ~3.3x but the eval verdict flipped PASS→FAIL. Verified against the eval
+    judge: this (append + disable-tools) config keeps PASS.
+    Measured: ~32k → ~17k input tokens/call (~1.9x), answer quality preserved (eval PASS).
     """
 
     name = "cli"
@@ -141,15 +170,20 @@ class CliBackend:
     def complete(self, system: str, prompt: str, max_tokens: int = 1024) -> str:
         # Note: the CLI controls its own output length; max_tokens is accepted for a
         # uniform interface but not forwarded (the print mode has no such flag).
+        # The prompt goes on STDIN (not a positional arg) so the variadic --disallowedTools
+        # can't swallow it; see the class docstring for the frugality rationale.
         cmd = [
             self.bin, "-p",
             "--output-format", "json",
             "--model", self.model,
-            "--append-system-prompt", system,
-            prompt,
+            "--append-system-prompt", system,   # APPEND, never --system-prompt (see class docstring)
+            "--setting-sources", "",
+            "--strict-mcp-config",
+            "--no-session-persistence",
+            "--disallowedTools", *_CLI_DISABLED_TOOLS,
         ]
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+            proc = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=600)
         except subprocess.TimeoutExpired as e:
             raise LLMError("claude CLI timed out after 600s") from e
         if proc.returncode != 0:
