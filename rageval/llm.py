@@ -40,6 +40,7 @@ import shutil
 import subprocess
 from typing import Protocol
 
+from . import pricing, usage
 from .config import SETTINGS, Settings
 
 try:
@@ -55,6 +56,65 @@ except ImportError:  # pragma: no cover - import guard
 
 class LLMError(RuntimeError):
     """Raised for any backend/credential/transport problem so callers can catch one type."""
+
+
+# ---------------------------------------------------------------------------
+# Usage telemetry (#61) — record token/cost per call into the ambient accumulator.
+# ---------------------------------------------------------------------------
+# These run AFTER a successful completion and feed rageval.usage.record(). They are wrapped so a
+# malformed/missing usage field can NEVER turn a good completion into an error: telemetry is
+# best-effort decoration, and a metrics hiccup must not break the actual answer.
+
+def _record_usage(backend: str, model: str, resp) -> None:
+    """Record usage from an SDK response (Anthropic or OpenAI). The two SDKs name the token fields
+    differently, so we read whichever is present. Cost is ESTIMATED from pricing.py (these
+    providers return tokens but no price). Fully defensive: on any error, record zeros/None rather
+    than raise."""
+    try:
+        u = getattr(resp, "usage", None)
+        # Anthropic: input_tokens/output_tokens. OpenAI: prompt_tokens/completion_tokens.
+        input_tokens = int(
+            getattr(u, "input_tokens", None)
+            or getattr(u, "prompt_tokens", None)
+            or 0
+        )
+        output_tokens = int(
+            getattr(u, "output_tokens", None)
+            or getattr(u, "completion_tokens", None)
+            or 0
+        )
+        cost = pricing.estimate_cost(model, input_tokens, output_tokens)
+        usage.record(usage.CallUsage(
+            backend=backend, model=model,
+            input_tokens=input_tokens, output_tokens=output_tokens, cost_usd=cost,
+        ))
+    except Exception:  # noqa: BLE001 — never fail a completion over telemetry
+        usage.record(usage.CallUsage(backend=backend, model=model,
+                                     input_tokens=0, output_tokens=0, cost_usd=None))
+
+
+def _record_cli_usage(backend: str, model: str, data: dict) -> None:
+    """Record usage from the parsed `claude -p --output-format json` payload. The CLI reports both a
+    `usage` block AND `total_cost_usd`, so we take its cost directly (an *equivalent* figure — the
+    subscription isn't per-request-billed). Input tokens sum the plain + cache-read + cache-creation
+    counts so the number reflects everything the call actually consumed. Defensive throughout."""
+    try:
+        u = data.get("usage") or {}
+        input_tokens = int(
+            (u.get("input_tokens") or 0)
+            + (u.get("cache_read_input_tokens") or 0)
+            + (u.get("cache_creation_input_tokens") or 0)
+        )
+        output_tokens = int(u.get("output_tokens") or 0)
+        cost = data.get("total_cost_usd")
+        cost = float(cost) if cost is not None else None
+        usage.record(usage.CallUsage(
+            backend=backend, model=model,
+            input_tokens=input_tokens, output_tokens=output_tokens, cost_usd=cost,
+        ))
+    except Exception:  # noqa: BLE001 — never fail a completion over telemetry
+        usage.record(usage.CallUsage(backend=backend, model=model,
+                                     input_tokens=0, output_tokens=0, cost_usd=None))
 
 
 class LLMBackend(Protocol):
@@ -94,6 +154,45 @@ def resolve_backend(settings: Settings = SETTINGS) -> str:
         "No LLM backend available. Either set ANTHROPIC_API_KEY, or install the "
         "`claude` CLI (Claude Code) and sign in with your Claude.ai subscription."
     )
+
+
+# Curated model ids offered per backend for the runtime selector (#58). The UI shows these in a
+# dropdown but ALSO allows free-text, so this list is a convenience menu, not a hard allowlist — a
+# newer/renamed id the user types still works. api and cli both target Claude ids (same provider,
+# different transport); openai targets GPT ids. Kept short + GENERIC (public provider names only).
+CURATED_MODELS: dict[str, list[str]] = {
+    "api": ["claude-opus-4-8", "claude-sonnet-4-5", "claude-haiku-4-5"],
+    "cli": ["claude-opus-4-8", "claude-sonnet-4-5", "claude-haiku-4-5"],
+    "openai": ["gpt-4o", "gpt-4o-mini", "gpt-4-turbo"],
+}
+
+
+def _backend_present(backend: str) -> bool:
+    """Is `backend` usable on THIS host right now? Mirrors resolve_backend's credential/binary
+    checks, but as a pure boolean (no raise) so /backends can filter the menu to what will actually
+    work: api ⇐ ANTHROPIC_API_KEY, openai ⇐ OPENAI_API_KEY, cli ⇐ the `claude` binary on PATH."""
+    if backend == "api":
+        return bool(os.environ.get("ANTHROPIC_API_KEY"))
+    if backend == "openai":
+        return bool(os.environ.get("OPENAI_API_KEY"))
+    if backend == "cli":
+        return shutil.which("claude") is not None
+    return False
+
+
+def available_backends(settings: Settings = SETTINGS) -> dict:
+    """Describe the backend menu for the runtime selector (#58): the ACTIVE {backend, model} plus,
+    for each known backend, whether it's present on this host and its curated model list. The UI
+    uses `present` to show only backends that will work, and `models` to seed the model dropdown."""
+    st = backend_status(settings)
+    available = [
+        {"backend": b, "present": _backend_present(b), "models": CURATED_MODELS.get(b, [])}
+        for b in ("api", "cli", "openai")
+    ]
+    return {
+        "active": {"backend": st["active_backend"], "model": st["model"]},
+        "available": available,
+    }
 
 
 def backend_status(settings: Settings = SETTINGS) -> dict:
@@ -137,6 +236,10 @@ class ApiBackend:
             )
         except Exception as e:  # noqa: BLE001 - normalise to one error type
             raise LLMError(f"Anthropic API call failed: {e}") from e
+        # TELEMETRY (#61): record token usage + an estimated cost for this call. The SDK returns a
+        # token count but no price, so we estimate from pricing.py. Wrapped defensively — a missing
+        # usage field or a pricing hiccup must NEVER fail a completion that already succeeded.
+        _record_usage(self.name, self.model, resp)
         # A response is a list of content blocks; collect the text ones.
         parts = [b.text for b in resp.content if getattr(b, "type", None) == "text"]
         return "\n".join(parts).strip()
@@ -194,6 +297,9 @@ class OpenAIBackend:
                     continue  # wrong token param for this model → try the other
                 raise LLMError(f"OpenAI API call failed: {e}") from e
             self._token_param = pname  # remember the winner so later calls don't re-probe
+            # TELEMETRY (#61): record usage + estimated cost, same defensive contract as the API
+            # backend — the OpenAI SDK reports tokens but no price, so we estimate from pricing.py.
+            _record_usage(self.name, self.model, resp)
             content = resp.choices[0].message.content if resp.choices else None
             return (content or "").strip()
         raise LLMError(f"OpenAI API call failed: {last_err}")
@@ -270,6 +376,12 @@ class CliBackend:
             raise LLMError(f"could not parse claude CLI output: {proc.stdout[:300]}")
         if data.get("is_error"):
             raise LLMError(f"claude CLI reported error: {str(data.get('result', ''))[:300]}")
+        # TELEMETRY (#61): the CLI json carries its OWN usage block AND a `total_cost_usd`, so —
+        # unlike the API/OpenAI backends — we take the cost straight from the CLI rather than
+        # estimating it. NOTE that figure is an *equivalent* cost: a Claude.ai subscription is flat
+        # -rate, NOT billed per request, so `total_cost_usd` is "what this would cost on the API",
+        # not an actual charge. The UI labels it as such. Defensive: any missing field → zeros/None.
+        _record_cli_usage(self.name, self.model, data)
         return str(data.get("result", "")).strip()
 
 

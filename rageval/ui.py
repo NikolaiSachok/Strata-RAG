@@ -143,6 +143,43 @@ def call_chat(
         raise APIError(f"Request to {base_url}/chat failed: {e}{hint}") from e
 
 
+def call_get_json(
+    get: Callable[..., Any],
+    url: str,
+    timeout: float = 5.0,
+) -> dict[str, Any] | None:
+    """GET a JSON endpoint and return the parsed body, or ``None`` if it's unreachable/non-2xx.
+
+    A best-effort GET used for optional status endpoints (``/backends``): a failure returns None so
+    the UI degrades (hides the selector) instead of erroring the whole page. Shares the never-raise
+    contract with ``call_health``."""
+    try:
+        resp = get(url, timeout=timeout)
+        resp.raise_for_status()
+        return resp.json()
+    except Exception:  # noqa: BLE001 — optional decoration; never break the page.
+        return None
+
+
+def call_post_json(
+    post: Callable[..., Any],
+    url: str,
+    body: dict[str, Any],
+    timeout: float = 30.0,
+) -> dict[str, Any]:
+    """POST a JSON body and return the parsed response, normalising any failure into ``APIError``.
+
+    Used for ``/config`` (the runtime backend switch). Unlike the best-effort GETs this RAISES on
+    failure, because a failed switch is something the user must see (the sidebar surfaces the
+    message) — a silent no-op would leave them thinking the backend changed when it didn't."""
+    try:
+        resp = post(url, json=body, timeout=timeout)
+        resp.raise_for_status()
+        return resp.json()
+    except Exception as e:  # noqa: BLE001 — collapse any transport/HTTP error into one UI error.
+        raise APIError(f"POST {url} failed: {e}") from e
+
+
 def call_health(
     get: Callable[..., Any],
     base_url: str,
@@ -272,6 +309,112 @@ def shape_response(data: dict[str, Any]) -> dict[str, Any]:
         "trajectory": shape_trajectory(data),
         "eval": shape_eval(data),
         "guardrail": shape_guardrail(data),
+        "usage": shape_usage(data),
+    }
+
+
+def _format_cost(cost: float | None, backend: str) -> str:
+    """Format a cost figure for display, or a clear placeholder when it's unknown/subscription.
+
+    The CLI backend runs on a flat-rate subscription, so its cost is an *equivalent* figure, not a
+    per-request charge — we say so explicitly rather than imply a bill. A None cost (unpriced model
+    on a metered backend) reads as 'cost unavailable', never a misleading '$0.00'."""
+    if cost is None:
+        return "cost unavailable (model not in price table)"
+    if backend == "cli":
+        return f"${cost:.4f} (subscription — not billed per request)"
+    return f"${cost:.4f}"
+
+
+def shape_usage(data: dict[str, Any]) -> dict[str, Any]:
+    """View model for the per-answer token/cost panel (issue #61).
+
+    Reads the response's ``usage`` block (may be absent on a degraded/older response) into a small,
+    render-ready dict: raw token/call counts (for accumulating a session total) plus a preformatted
+    cost string that already accounts for the CLI-subscription vs metered distinction. Tolerant of a
+    missing block so the UI never KeyErrors."""
+    u = data.get("usage") or {}
+    backend = u.get("backend", "")
+    cost = u.get("cost_usd")
+    return {
+        "present": bool(u),
+        "n_calls": int(u.get("n_calls", 0) or 0),
+        "input_tokens": int(u.get("input_tokens", 0) or 0),
+        "output_tokens": int(u.get("output_tokens", 0) or 0),
+        "cost_usd": cost,
+        "backend": backend,
+        "model": u.get("model", ""),
+        "cost_str": _format_cost(cost, backend),
+    }
+
+
+def add_usage_to_total(total: dict[str, Any], usage_view: dict[str, Any]) -> dict[str, Any]:
+    """Fold one answer's usage into the running SESSION total (issue #61), non-mutating.
+
+    Returns a NEW total dict so the Streamlit session_state assignment stays explicit (mirrors
+    ``append_turn``). Tokens and call counts always sum. Cost is the honest part: once ANY turn's
+    cost is unknown (None — an unpriced model), the session total's cost becomes None too, because a
+    partial sum would understate the real spend. ``cost_known`` tracks whether every turn so far was
+    priceable.
+
+    A turn with NO usage block (``present`` False — e.g. an older/degraded server that returned
+    ``usage: null``) carries no data to fold, so the running total is returned UNCHANGED. Only a
+    *present* turn whose cost is None (an unpriceable model, handled below) blanks the session cost —
+    absence of data must never be mistaken for "unpriceable" (a data-less turn was otherwise
+    permanently poisoning the session total to n/a)."""
+    if not usage_view.get("present"):
+        return dict(total)
+    n_calls = total.get("n_calls", 0) + usage_view["n_calls"]
+    input_tokens = total.get("input_tokens", 0) + usage_view["input_tokens"]
+    output_tokens = total.get("output_tokens", 0) + usage_view["output_tokens"]
+
+    prev_cost = total.get("cost_usd", 0.0)
+    cost_known = total.get("cost_known", True)
+    this_cost = usage_view["cost_usd"]
+    if not cost_known or this_cost is None:
+        new_cost, cost_known = None, False
+    else:
+        new_cost = (prev_cost or 0.0) + this_cost
+    return {
+        "n_calls": n_calls,
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "cost_usd": new_cost,
+        "cost_known": cost_known,
+    }
+
+
+def shape_session_total(total: dict[str, Any]) -> str:
+    """One-line render of the running session total (tokens + cost) for the sidebar.
+
+    Cost reads 'n/a' once any turn was unpriceable (``cost_usd`` None) so the sidebar never shows a
+    misleadingly-low partial sum. Pure so the sidebar formatting is unit-tested without Streamlit."""
+    cost = total.get("cost_usd")
+    cost_str = f"${cost:.4f}" if cost is not None else "n/a"
+    return (
+        f"{total.get('n_calls', 0)} calls · "
+        f"{total.get('input_tokens', 0)} in / {total.get('output_tokens', 0)} out tokens · "
+        f"cost {cost_str}"
+    )
+
+
+def shape_backends(data: dict[str, Any] | None) -> dict[str, Any]:
+    """View model for the runtime backend/model selector (issue #58).
+
+    Reads ``/backends`` into: the list of PRESENT backend names (the only ones worth offering), a
+    ``models`` map (backend → curated model list to seed the picker), and the ACTIVE {backend,
+    model}. Tolerant of a missing/None body (e.g. an older server without /backends) → an empty
+    selector the UI simply hides."""
+    d = data or {}
+    available = d.get("available") or []
+    present = [b.get("backend") for b in available if b.get("present")]
+    models = {b.get("backend"): list(b.get("models") or []) for b in available}
+    active = d.get("active") or {}
+    return {
+        "present": present,
+        "models": models,
+        "active_backend": active.get("backend"),
+        "active_model": active.get("model"),
     }
 
 
@@ -354,6 +497,18 @@ def _render_guardrail(st, g: dict[str, Any]) -> None:
             st.markdown(f"_quarantined chunks:_ {', '.join(g['quarantined_chunks'])}")
 
 
+def _render_usage(st, u: dict[str, Any]) -> None:
+    if not u["present"]:
+        return
+    st.markdown(
+        f"**Usage** — {u['n_calls']} LLM call(s) · "
+        f"{u['input_tokens']} in / {u['output_tokens']} out tokens · {u['cost_str']}"
+    )
+    with st.expander("Usage detail (per-call token/cost breakdown)"):
+        st.markdown(f"_backend:_ `{u['backend'] or '—'}` · _model:_ `{u['model'] or '—'}`")
+        st.json(u)
+
+
 def _render_turn(st, view: dict[str, Any]) -> None:
     """Render one assistant turn's full view model (answer + every engine signal)."""
     st.markdown(view["answer"] or "_(no answer)_")
@@ -362,6 +517,7 @@ def _render_turn(st, view: dict[str, Any]) -> None:
     _render_trajectory(st, view["trajectory"])
     _render_eval(st, view["eval"])
     _render_guardrail(st, view["guardrail"])
+    _render_usage(st, view["usage"])
 
 
 def main() -> None:  # pragma: no cover — Streamlit glue, exercised manually, not in unit tests.
@@ -386,9 +542,44 @@ def main() -> None:  # pragma: no cover — Streamlit glue, exercised manually, 
             st.success(line)
         else:
             st.warning(f"No /health from {base_url} — is `uvicorn rageval.api:app` running?")
+
+        # --- Runtime backend + model selector (#58). Shows only backends present on the host; on
+        # change POSTs /config to hot-swap the server's active LLM (documented server-global). ---
+        backends_view = shape_backends(call_get_json(requests.get, f"{base_url}/backends"))
+        present = backends_view["present"]
+        if present:
+            st.subheader("LLM backend / model")
+            active_backend = backends_view["active_backend"]
+            idx = present.index(active_backend) if active_backend in present else 0
+            chosen_backend = st.selectbox("Backend", present, index=idx)
+            models = backends_view["models"].get(chosen_backend, [])
+            # Curated dropdown + a free-text override so a newer/renamed id still works.
+            picked = st.selectbox("Model (curated)", models or ["(none)"], index=0)
+            override = st.text_input("…or model override (free text)", value="")
+            model = override.strip() or (picked if picked != "(none)" else "")
+            if st.button("Apply backend/model") and model:
+                try:
+                    result = call_post_json(
+                        requests.post, f"{base_url}/config",
+                        {"backend": chosen_backend, "model": model},
+                    )
+                    st.success(f"Now serving: {result['backend']} · {result['model']}")
+                except APIError as e:
+                    st.error(str(e))
+            st.caption(f"Active: `{backends_view['active_backend']}` · "
+                       f"`{backends_view['active_model']}` (server-global switch)")
+
+        # --- Session cumulative usage total (#61). ---
+        session_total: dict[str, Any] = st.session_state.setdefault(
+            "usage_total", {"n_calls": 0, "input_tokens": 0, "output_tokens": 0,
+                            "cost_usd": 0.0, "cost_known": True})
+        st.subheader("Session usage")
+        st.info(shape_session_total(session_total))
+
         if st.button("Clear conversation"):
             st.session_state.pop("history", None)
             st.session_state.pop("turns", None)
+            st.session_state.pop("usage_total", None)
             st.rerun()
 
     # --- Multi-turn state: the client owns the transcript and replays it each /chat call. ---
@@ -433,6 +624,10 @@ def main() -> None:  # pragma: no cover — Streamlit glue, exercised manually, 
             {"role": "user", "content": question},
             {"role": "assistant", "view": view},
         ]
+        # Fold this turn's usage into the running session total (#61) so the sidebar reflects it on
+        # the next rerun.
+        st.session_state["usage_total"] = add_usage_to_total(
+            st.session_state.get("usage_total", {}), view["usage"])
 
 
 if __name__ == "__main__":  # pragma: no cover
