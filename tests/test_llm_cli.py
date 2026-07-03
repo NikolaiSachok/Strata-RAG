@@ -44,10 +44,11 @@ def test_cli_lean_invocation(captured_cli):
     assert captured_cli["input"] == "USER_PROMPT"
     assert "USER_PROMPT" not in cmd
 
-    # REPLACE the default agent system prompt, don't append to it.
-    assert "--system-prompt" in cmd
-    assert "--append-system-prompt" not in cmd
-    assert cmd[cmd.index("--system-prompt") + 1] == "SYSTEM_PROMPT"
+    # APPEND our system prompt — must NOT replace the default agent scaffolding via --system-prompt
+    # (replacing it breaks the agent's text tool-protocol; verified against the eval judge).
+    assert "--append-system-prompt" in cmd
+    assert "--system-prompt" not in cmd  # the bare replace flag, distinct from --append-system-prompt
+    assert cmd[cmd.index("--append-system-prompt") + 1] == "SYSTEM_PROMPT"
 
     # No CLAUDE.md / skills / hooks, no MCP servers, no transcript on disk.
     assert cmd[cmd.index("--setting-sources") + 1] == ""

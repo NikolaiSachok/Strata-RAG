@@ -140,17 +140,23 @@ class CliBackend:
     the model's text. We parse that out.
 
     FRUGAL INVOCATION. `claude -p` is a full Claude Code *agent* session, not a bare completion:
-    by default each call ships the default agent system prompt, the cwd's + user's CLAUDE.md,
-    skills/hooks/plugins, every configured MCP server, AND all built-in tool schemas — tens of
-    thousands of input tokens of overhead, on EVERY call, billed to the subscription. This backend
-    only needs a plain completion, so we strip all of it:
-      * `--system-prompt`   REPLACES the default agent system prompt with ours (vs appending to it).
-      * `--setting-sources ""`  loads no user/project/local settings → no CLAUDE.md / skills / hooks.
+    by default each call ships the default agent system prompt, skills/hooks, every configured MCP
+    server, AND all built-in tool schemas — tens of thousands of input tokens of overhead, on EVERY
+    call, billed to the subscription. We strip the parts a RAG completion doesn't need:
+      * `--disallowedTools …`   drop the built-in tool schemas (~14.5k tokens/call) — the big win.
       * `--strict-mcp-config`   with no `--mcp-config` → ignore all MCP servers.
-      * `--disallowedTools …`   drop the built-in tool schemas (a completion uses no tools).
+      * `--setting-sources ""`  load no user/project/local settings (no skills/hooks). Small token
+                                effect, but keeps corpus-irrelevant config out of the prompt.
       * `--no-session-persistence`  don't write a transcript per call to ~/.claude/projects.
       * the prompt is passed on STDIN so the variadic `--disallowedTools` can't consume it.
-    Measured: ~32k → ~10k input tokens for the same call (~3.3x), with identical output.
+
+    CAUTION — do NOT use `--system-prompt` (replace) here. The agent's tool protocol is *text-based*
+    (the model emits a JSON action naming semantic_search/query_metadata; the loop parses it). That
+    behaviour relies on the default agent scaffolding, so we APPEND our system prompt. Replacing it
+    (plus dropping tool schemas) made the model treat those as missing external/MCP tools and REFUSE
+    to answer — tokens fell ~3.3x but the eval verdict flipped PASS→FAIL. Verified against the eval
+    judge: this (append + disable-tools) config keeps PASS.
+    Measured: ~32k → ~17k input tokens/call (~1.9x), answer quality preserved (eval PASS).
     """
 
     name = "cli"
@@ -170,7 +176,7 @@ class CliBackend:
             self.bin, "-p",
             "--output-format", "json",
             "--model", self.model,
-            "--system-prompt", system,
+            "--append-system-prompt", system,   # APPEND, never --system-prompt (see class docstring)
             "--setting-sources", "",
             "--strict-mcp-config",
             "--no-session-persistence",
