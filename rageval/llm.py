@@ -173,7 +173,8 @@ CURATED_MODELS: dict[str, list[str]] = {
 # the dropdown offers things that actually work as a generation backend.
 _OPENAI_NON_CHAT_MARKERS = (
     "embedding", "audio", "tts", "whisper", "image", "realtime", "moderation",
-    "dall", "search-preview", "-instruct", "-codex",
+    "dall", "sora", "video", "transcribe", "search", "deep-research",
+    "computer-use", "-instruct", "-codex",
 )
 
 # Per-PROCESS cache of the live model list, keyed by backend. Populated on the FIRST successful
@@ -194,9 +195,20 @@ def _list_openai_models(settings: Settings) -> list[str]:
     chat = [i for i in ids if not any(mark in i for mark in _OPENAI_NON_CHAT_MARKERS)]
     if not chat:
         raise LLMError("no chat models returned")  # treat an empty result as a failed fetch
-    # Reverse sort groups newer families first deterministically (gpt-5.x above gpt-4.x above
-    # gpt-3.5) — a good-enough "newest first" for a menu without a real version parser.
-    return sorted(chat, reverse=True)
+    # Order the menu so the models people actually pick surface FIRST: gpt-* families, then the
+    # o-series reasoning models, then anything else — id-descending within each group so newer ids
+    # (gpt-5.4 above gpt-4o) come first. A plain reverse sort floats non-gpt ids (e.g. 's...'/'o...')
+    # above the gpt models, burying what the user came for; the two stable sorts fix that.
+    def _rank(mid: str) -> int:
+        if mid.startswith("gpt-"):
+            return 0
+        if mid.startswith(("o1", "o3", "o4", "chatgpt")):
+            return 1
+        return 2
+
+    chat.sort(reverse=True)     # id descending within the (about-to-be-applied) stable grouping
+    chat.sort(key=_rank)        # stable: gpt-* group first, preserving the descending id order
+    return chat
 
 
 def _list_anthropic_models(settings: Settings) -> list[str]:
