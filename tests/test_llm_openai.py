@@ -162,6 +162,23 @@ def test_list_models_openai_filters_and_sorts_newest_first(monkeypatch):
     assert out.index("gpt-5") < out.index("gpt-4o")
 
 
+def test_list_models_excludes_video_deep_research_and_ranks_gpt_first(monkeypatch):
+    # Regression: sora-* (video), *-deep-research, and *-search-api leaked in as "chat" models, and
+    # the reverse-alpha sort floated them ABOVE the gpt models (buried what the user came for). They
+    # must be dropped, and gpt-* must rank before the o-series.
+    calls: list = []
+    ids = [
+        "sora-2-pro", "sora-2", "o4-mini-deep-research", "gpt-5-search-api",
+        "o4-mini", "gpt-4o", "gpt-5.4-mini", "gpt-5",
+    ]
+    monkeypatch.setattr(llm_mod, "openai", _fake_openai_models(ids, calls))
+    out = llm_mod.list_models("openai")
+    assert not any(("sora" in m or "deep-research" in m or "search" in m) for m in out)
+    assert set(out) == {"gpt-5.4-mini", "gpt-5", "gpt-4o", "o4-mini"}
+    assert out[0].startswith("gpt-")                         # a gpt model tops the menu, not o4/sora
+    assert out.index("gpt-4o") < out.index("o4-mini")        # gpt-* group ranks before o-series
+
+
 def test_list_models_caches_after_first_success(monkeypatch):
     calls: list = []
     monkeypatch.setattr(llm_mod, "openai", _fake_openai_models(["gpt-5", "gpt-4o"], calls))
