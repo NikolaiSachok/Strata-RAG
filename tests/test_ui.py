@@ -88,6 +88,21 @@ def test_api_url_from_env_overrides_and_strips_slash():
     assert ui.api_url_from_env({"RAGEVAL_API_URL": "http://host:9000/"}) == "http://host:9000"
 
 
+def test_chat_timeout_default_when_unset():
+    assert ui.chat_timeout_from_env({}) == ui.DEFAULT_CHAT_TIMEOUT
+
+
+def test_chat_timeout_from_env_override():
+    assert ui.chat_timeout_from_env({"RAGEVAL_UI_TIMEOUT": "600"}) == 600.0
+
+
+def test_chat_timeout_bad_or_nonpositive_values_fall_back():
+    # A non-numeric, empty, zero, or negative override must never yield a zero/negative timeout
+    # (which would fail every request) — it falls back to the safe default.
+    for bad in ("", "abc", "0", "-5"):
+        assert ui.chat_timeout_from_env({"RAGEVAL_UI_TIMEOUT": bad}) == ui.DEFAULT_CHAT_TIMEOUT
+
+
 # ===========================================================================
 # History handling + request building
 # ===========================================================================
@@ -121,8 +136,20 @@ def test_call_chat_posts_to_chat_with_body():
     out = ui.call_chat(post, "http://localhost:8000", "now", history)
     assert post.url == "http://localhost:8000/chat"
     assert post.json == {"question": "now", "history": history}
-    assert post.timeout == 120.0
+    assert post.timeout == ui.DEFAULT_CHAT_TIMEOUT
     assert out["answer"].startswith("Games:")
+
+
+def test_call_chat_timeout_error_carries_actionable_hint():
+    # A read-timeout should surface the knob to raise it (not just the raw transport error), so the
+    # user knows a slow agent turn isn't a broken backend.
+    def slow(*a, **k):
+        raise TimeoutError("Read timed out. (read timeout=300.0)")
+    with pytest.raises(ui.APIError) as ei:
+        ui.call_chat(slow, "http://localhost:8000", "q", [], timeout=300.0)
+    msg = str(ei.value)
+    assert "RAGEVAL_UI_TIMEOUT" in msg
+    assert "300" in msg
 
 
 def test_call_chat_wraps_transport_error_as_apierror():

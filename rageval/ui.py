@@ -23,6 +23,8 @@ Run it with the API already serving on :8000::
     streamlit run rageval/ui.py         # terminal 2  (or: python -m streamlit run rageval/ui.py)
 
 Point it at a non-default backend with the ``RAGEVAL_API_URL`` env var or the sidebar field.
+Raise the per-request read timeout with ``RAGEVAL_UI_TIMEOUT`` (seconds) when the agentic loop
+runs long — see ``chat_timeout_from_env`` below.
 
 Run from the repo root so ``.streamlit/config.toml`` is picked up (it sets ``toolbarMode=minimal``,
 which hides the dev toolbar so Cmd/Ctrl+C copies text instead of triggering "clear cache"). If you
@@ -37,6 +39,16 @@ from typing import Any, Callable
 # Default backend. Overridable via env (read at import) or the sidebar field (read per-run).
 DEFAULT_API_URL = "http://localhost:8000"
 
+# Default per-request READ timeout for /chat, in seconds. A single /chat turn is an agentic ReAct
+# loop of up to MAX_TOOL_CALLS tool steps, and EACH step re-enters the loop prompt, the compose
+# prompt, AND the faithfulness judge. Over the CLI LLM backend (no API key — the zero-config
+# default) every one of those is a fresh `claude` subprocess, so a worst-case turn is a dozen-plus
+# model calls and legitimately takes minutes. 120s was shorter than that honest envelope, so a
+# slow-but-successful turn showed the user a spurious "Read timed out" while the server was still
+# working. 300s covers the worst case; override via RAGEVAL_UI_TIMEOUT (e.g. lower it for the fast
+# API backend, raise it for Opus over CLI).
+DEFAULT_CHAT_TIMEOUT = 300.0
+
 
 def api_url_from_env(environ: dict[str, str] | None = None) -> str:
     """Resolve the backend base URL from the environment, falling back to the default.
@@ -45,6 +57,23 @@ def api_url_from_env(environ: dict[str, str] | None = None) -> str:
     slash is stripped so callers can safely append ``/chat`` etc."""
     env = environ if environ is not None else os.environ
     return env.get("RAGEVAL_API_URL", DEFAULT_API_URL).rstrip("/")
+
+
+def chat_timeout_from_env(environ: dict[str, str] | None = None) -> float:
+    """Resolve the /chat read timeout (seconds) from ``RAGEVAL_UI_TIMEOUT``, else the default.
+
+    Pure + injectable (mirrors ``api_url_from_env``) so it's testable without the real environment.
+    A missing, empty, non-numeric, or non-positive value falls back to ``DEFAULT_CHAT_TIMEOUT`` —
+    a bad override must never make the timeout zero/negative (which would fail every request)."""
+    env = environ if environ is not None else os.environ
+    raw = env.get("RAGEVAL_UI_TIMEOUT", "").strip()
+    if not raw:
+        return DEFAULT_CHAT_TIMEOUT
+    try:
+        value = float(raw)
+    except ValueError:
+        return DEFAULT_CHAT_TIMEOUT
+    return value if value > 0 else DEFAULT_CHAT_TIMEOUT
 
 
 # ---------------------------------------------------------------------------
@@ -88,13 +117,15 @@ def call_chat(
     base_url: str,
     question: str,
     history: list[dict[str, str]],
-    timeout: float = 120.0,
+    timeout: float = DEFAULT_CHAT_TIMEOUT,
 ) -> dict[str, Any]:
     """POST one turn to ``{base_url}/chat`` and return the parsed JSON body.
 
     ``post`` is the injected transport (``requests.post`` in the app, a mock in tests). Any
     transport failure or non-2xx response is normalised into an ``APIError`` with a readable
-    message, so the render layer has a single, simple failure mode to handle."""
+    message, so the render layer has a single, simple failure mode to handle. A read-timeout is
+    called out specifically (with the knob to raise) because the agentic loop legitimately runs
+    long over the CLI backend — a timeout usually means "too slow", not "broken"."""
     body = build_chat_request(question, history)
     try:
         resp = post(f"{base_url}/chat", json=body, timeout=timeout)
@@ -103,7 +134,13 @@ def call_chat(
     except APIError:
         raise
     except Exception as e:  # noqa: BLE001 — collapse any transport/parse error into one UI error.
-        raise APIError(f"Request to {base_url}/chat failed: {e}") from e
+        hint = ""
+        if "timed out" in str(e).lower() or "timeout" in type(e).__name__.lower():
+            hint = (
+                f" — the agent turn exceeded {timeout:.0f}s (the server may still be working). "
+                "Raise RAGEVAL_UI_TIMEOUT, or use the faster API LLM backend."
+            )
+        raise APIError(f"Request to {base_url}/chat failed: {e}{hint}") from e
 
 
 def call_health(
@@ -373,7 +410,10 @@ def main() -> None:  # pragma: no cover — Streamlit glue, exercised manually, 
         with st.chat_message("assistant"):
             with st.spinner("Routing, retrieving, reasoning, and evaluating…"):
                 try:
-                    data = call_chat(requests.post, base_url, question, history)
+                    data = call_chat(
+                        requests.post, base_url, question, history,
+                        timeout=chat_timeout_from_env(),
+                    )
                 except APIError as e:
                     st.error(str(e))
                     st.stop()
