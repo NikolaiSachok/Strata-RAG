@@ -169,8 +169,8 @@ class Settings:
     # --- LLM (generation + judge + enrichment + the Tier-2 rule advisor) ----
     # Backend selection mirrors the original demo: explicit override, else API key,
     # else `claude` CLI. Resolved lazily in llm.py so importing config is free.
-    llm_backend: str  # "auto" | "api" | "cli"
-    model: str        # Anthropic model id used for generation, judging, enrichment.
+    llm_backend: str  # "auto" | "api" | "cli" | "openai" (openai is explicit-only, never auto)
+    model: str        # model id for generation/judging/enrichment (Anthropic id, or the openai backend's provider id)
 
     # --- Multimodal provider seams (Phase 1.5; see vision.py / ocr.py) ------
     # PLUGGABLE backends for the two image→text tasks, selected by name from a registry.
