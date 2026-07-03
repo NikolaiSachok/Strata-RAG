@@ -23,6 +23,10 @@ Run it with the API already serving on :8000::
     streamlit run rageval/ui.py         # terminal 2  (or: python -m streamlit run rageval/ui.py)
 
 Point it at a non-default backend with the ``RAGEVAL_API_URL`` env var or the sidebar field.
+
+Run from the repo root so ``.streamlit/config.toml`` is picked up (it sets ``toolbarMode=minimal``,
+which hides the dev toolbar so Cmd/Ctrl+C copies text instead of triggering "clear cache"). If you
+launch from another directory, pass ``--client.toolbarMode minimal`` on the command line instead.
 """
 
 from __future__ import annotations
