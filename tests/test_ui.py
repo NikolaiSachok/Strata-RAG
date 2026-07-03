@@ -393,6 +393,23 @@ def test_add_usage_to_total_unknown_cost_poisons_total():
     assert total["cost_usd"] is None
 
 
+def test_add_usage_to_total_absent_block_leaves_total_unchanged():
+    """Regression (review Major): a turn with NO usage block (present=False — a degraded/older
+    server returning usage: null) carries no data and must leave the running total UNCHANGED. It
+    must NOT be treated as 'unpriceable' and permanently poison the session cost to n/a — only a
+    *present* turn with a None cost should do that."""
+    total = ui.add_usage_to_total({}, ui.shape_usage({"usage": USAGE_BODY}))  # one real priced turn
+    priced_before = total["cost_usd"]
+    assert priced_before is not None and total["cost_known"] is True
+    # a data-less turn (no 'usage' key → shape_usage present=False, cost_usd=None)
+    total = ui.add_usage_to_total(total, ui.shape_usage({}))
+    assert total["cost_usd"] == priced_before      # unchanged, not blanked
+    assert total["cost_known"] is True             # not poisoned
+    # a subsequent real priced turn keeps accumulating normally
+    total = ui.add_usage_to_total(total, ui.shape_usage({"usage": USAGE_BODY}))
+    assert total["cost_usd"] is not None and total["cost_known"] is True
+
+
 def test_shape_session_total_line():
     total = {"n_calls": 6, "input_tokens": 3000, "output_tokens": 600, "cost_usd": 0.012,
              "cost_known": True}

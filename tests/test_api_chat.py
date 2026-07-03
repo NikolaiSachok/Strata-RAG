@@ -312,6 +312,17 @@ def test_config_unknown_backend_is_400(sidecar):
     assert "banana" in resp.json()["detail"]
 
 
+def test_config_blank_model_is_400_not_wedged(sidecar):
+    """A whitespace-only model passes pydantic min_length=1 (raw len 3) but strips to "" — it must
+    be rejected with a 400, NOT accepted and hot-swapped as an empty-model backend that then fails
+    every later call (review finding)."""
+    llm = ScriptedLLM([_final("x")])
+    with _client_with(llm) as client:
+        resp = client.post("/config", json={"backend": "api", "model": "   "})
+    assert resp.status_code == 400
+    assert "blank" in resp.json()["detail"].lower()
+
+
 def test_ask_still_works(sidecar):
     # /ask uses dispatch() (the #4 single-shot router), NOT the agent. A meaning question with no
     # aggregation phrasing and no LLM route slots is served by the semantic path (the StubPipeline),

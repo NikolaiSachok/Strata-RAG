@@ -355,7 +355,15 @@ def add_usage_to_total(total: dict[str, Any], usage_view: dict[str, Any]) -> dic
     ``append_turn``). Tokens and call counts always sum. Cost is the honest part: once ANY turn's
     cost is unknown (None — an unpriced model), the session total's cost becomes None too, because a
     partial sum would understate the real spend. ``cost_known`` tracks whether every turn so far was
-    priceable."""
+    priceable.
+
+    A turn with NO usage block (``present`` False — e.g. an older/degraded server that returned
+    ``usage: null``) carries no data to fold, so the running total is returned UNCHANGED. Only a
+    *present* turn whose cost is None (an unpriceable model, handled below) blanks the session cost —
+    absence of data must never be mistaken for "unpriceable" (a data-less turn was otherwise
+    permanently poisoning the session total to n/a)."""
+    if not usage_view.get("present"):
+        return dict(total)
     n_calls = total.get("n_calls", 0) + usage_view["n_calls"]
     input_tokens = total.get("input_tokens", 0) + usage_view["input_tokens"]
     output_tokens = total.get("output_tokens", 0) + usage_view["output_tokens"]

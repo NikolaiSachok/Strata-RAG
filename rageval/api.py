@@ -398,9 +398,14 @@ def config(req: ConfigRequest) -> dict:
     We do NOT rebuild the heavy pipeline (embedder + reranker + vector store — seconds to load and
     unrelated to the LLM). We rebuild ONLY the llm: construct the requested backend via the llm
     factory using a COPY of settings with `llm_backend`/`model` overridden, then reassign it onto
-    the live pipeline + judge. The agent reads `pipeline.llm` at call time, so it picks up the new
-    backend with no rebuild. Availability is validated first (unavailable → 400 with a clear
-    reason); any construction/other failure is guarded → 400/500, never a server crash."""
+    the live pipeline + judge + agent. NOTE: the agent CACHES its llm handle at construction (it does
+    NOT re-read `pipeline.llm` each call), so refreshing `state.agent.llm` below is REQUIRED, not
+    optional — do not remove it. Availability is validated first (unavailable → 400 with a clear
+    reason); any construction/other failure is guarded → 400/500, never a server crash.
+
+    NOT ATOMIC w.r.t. an in-flight turn: a switch that lands mid-turn can serve part of one question
+    on the old backend and part on the new. Harmless for the single-user demo (you don't switch mid
+    your own question); a multi-tenant deployment would snapshot the llm per request instead."""
     if state.pipeline is None or state.judge is None:
         raise HTTPException(status_code=503,
                             detail="No pipeline is loaded; cannot switch the LLM backend.")
@@ -410,11 +415,18 @@ def config(req: ConfigRequest) -> dict:
         raise HTTPException(status_code=400,
                             detail=f"Unknown backend '{req.backend}'. Choose api, cli, or openai.")
 
+    # `min_length=1` only checks the RAW string, so a whitespace-only model survives it and then
+    # strips to "" — which the backend constructors accept, silently wedging the pipeline (200 now,
+    # a provider error on every later call). Guard the STRIPPED value.
+    model = req.model.strip()
+    if not model:
+        raise HTTPException(status_code=400, detail="model must not be blank.")
+
     # Build settings overridden to the requested backend+model. `llm_backend` is an explicit choice
     # here (not "auto"), so get_llm/resolve_backend enforce that backend's credential/binary and
     # raise a precise LLMError if it's absent — which we surface as a clean 400.
     base = getattr(state.pipeline, "settings", None) or Settings.load()
-    new_settings = dataclasses.replace(base, llm_backend=backend, model=req.model.strip())
+    new_settings = dataclasses.replace(base, llm_backend=backend, model=model)
 
     try:
         new_llm = get_llm(new_settings)
@@ -427,7 +439,7 @@ def config(req: ConfigRequest) -> dict:
                             detail=f"Failed to switch backend: {e}") from e
 
     # Hot-swap the llm onto the live objects. The pipeline/judge keep all their heavy state; only
-    # the (cheap) LLM handle changes. The agent uses pipeline.llm at call time, so no agent rebuild.
+    # the (cheap) LLM handle changes. The agent caches its handle, so all THREE are refreshed below.
     state.pipeline.llm = new_llm
     state.judge.llm = new_llm
     if state.agent is not None:
