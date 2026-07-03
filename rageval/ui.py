@@ -25,6 +25,10 @@ Run it with the API already serving on :8000::
 Point it at a non-default backend with the ``RAGEVAL_API_URL`` env var or the sidebar field.
 Raise the per-request read timeout with ``RAGEVAL_UI_TIMEOUT`` (seconds) when the agentic loop
 runs long — see ``chat_timeout_from_env`` below.
+
+Run from the repo root so ``.streamlit/config.toml`` is picked up (it sets ``toolbarMode=minimal``,
+which hides the dev toolbar so Cmd/Ctrl+C copies text instead of triggering "clear cache"). If you
+launch from another directory, pass ``--client.toolbarMode minimal`` on the command line instead.
 """
 
 from __future__ import annotations

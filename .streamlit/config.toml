@@ -1,0 +1,8 @@
+# Streamlit config for the Strata-RAG chat UI (rageval/ui.py).
+# Picked up automatically when `streamlit run` is invoked from the repo root.
+[client]
+# Hide the developer toolbar and its keyboard shortcuts. This is an end-user chat UI, so the
+# dev-only actions (rerun / clear-cache / deploy) aren't wanted — and critically, Streamlit's bare
+# `C` "clear cache" shortcut fires on Cmd/Ctrl+C *copy*, popping the dialog when you meant to copy
+# chat text (issue #59). "minimal" removes the toolbar and those shortcuts.
+toolbarMode = "minimal"
