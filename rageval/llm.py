@@ -167,6 +167,81 @@ CURATED_MODELS: dict[str, list[str]] = {
 }
 
 
+# Substrings that mark a NON-chat OpenAI model id (embeddings, audio, image, moderation, the
+# fine-tuning `-instruct` completions models, codex, etc.). `models.list()` returns every model the
+# key can see, most of which the chat/completions endpoint can't serve — we keep only chat models so
+# the dropdown offers things that actually work as a generation backend.
+_OPENAI_NON_CHAT_MARKERS = (
+    "embedding", "audio", "tts", "whisper", "image", "realtime", "moderation",
+    "dall", "search-preview", "-instruct", "-codex",
+)
+
+# Per-PROCESS cache of the live model list, keyed by backend. Populated on the FIRST successful
+# fetch and returned thereafter — `/backends` is polled on every sidebar render, so we must NOT hit
+# the provider network each time. A FAILED fetch is deliberately NOT cached (see list_models), so
+# the next call retries once a key/binary appears.
+_MODEL_CACHE: dict[str, list[str]] = {}
+
+
+def _list_openai_models(settings: Settings) -> list[str]:
+    """Fetch chat-capable model ids from an OpenAI-compatible endpoint. Raises on any SDK/transport
+    problem (the caller turns that into the curated fallback)."""
+    if openai is None:
+        raise LLMError("openai SDK not installed")
+    base_url = os.environ.get("RAGEVAL_OPENAI_BASE_URL", "").strip() or None
+    client = openai.OpenAI(base_url=base_url) if base_url else openai.OpenAI()
+    ids = [m.id for m in client.models.list() if getattr(m, "id", None)]
+    chat = [i for i in ids if not any(mark in i for mark in _OPENAI_NON_CHAT_MARKERS)]
+    if not chat:
+        raise LLMError("no chat models returned")  # treat an empty result as a failed fetch
+    # Reverse sort groups newer families first deterministically (gpt-5.x above gpt-4.x above
+    # gpt-3.5) — a good-enough "newest first" for a menu without a real version parser.
+    return sorted(chat, reverse=True)
+
+
+def _list_anthropic_models(settings: Settings) -> list[str]:
+    """Fetch model ids from the Anthropic SDK. Raises on any SDK/transport problem."""
+    if anthropic is None:
+        raise LLMError("anthropic SDK not installed")
+    ids = [m.id for m in anthropic.Anthropic().models.list() if getattr(m, "id", None)]
+    if not ids:
+        raise LLMError("no models returned")
+    return ids
+
+
+def list_models(backend: str, settings: Settings = SETTINGS) -> list[str]:
+    """The LIVE model menu for `backend`, cached per-process, with a curated fallback (#63).
+
+    Where the ids come from:
+      * openai → the endpoint's `models.list()`, filtered to chat models + sorted newest-first.
+      * api    → the Anthropic SDK's `models.list()`.
+      * cli    → CURATED_MODELS["cli"] (the CLI is a subprocess, not an SDK — no live list to fetch).
+
+    NEVER raises: any failure (missing key, SDK not installed, network error, empty result) falls
+    back to CURATED_MODELS.get(backend, []). A live list is fetched at most ONCE per process — the
+    first success is cached and reused, because /backends is polled on every sidebar render and we
+    must not hit the provider each time. A FAILED fetch is NOT cached, so the next call retries once
+    a credential appears (a key set after startup shouldn't leave the menu stuck on the fallback)."""
+    if backend in _MODEL_CACHE:
+        return _MODEL_CACHE[backend]
+    if backend == "cli":
+        # No live source for the subprocess backend — the curated list IS the menu. Cache it so the
+        # membership check above stays cheap; it never changes within a process.
+        _MODEL_CACHE[backend] = list(CURATED_MODELS.get("cli", []))
+        return _MODEL_CACHE[backend]
+    try:
+        if backend == "openai":
+            models = _list_openai_models(settings)
+        elif backend == "api":
+            models = _list_anthropic_models(settings)
+        else:
+            return CURATED_MODELS.get(backend, [])
+    except Exception:  # noqa: BLE001 — a failed fetch degrades to curated, never crashes /backends.
+        return CURATED_MODELS.get(backend, [])
+    _MODEL_CACHE[backend] = models  # cache ONLY on success, so a later key set can still retry
+    return models
+
+
 def _backend_present(backend: str) -> bool:
     """Is `backend` usable on THIS host right now? Mirrors resolve_backend's credential/binary
     checks, but as a pure boolean (no raise) so /backends can filter the menu to what will actually
@@ -180,13 +255,39 @@ def _backend_present(backend: str) -> bool:
     return False
 
 
+def _model_menu(backend: str, present: bool, settings: Settings) -> list[dict]:
+    """Build one backend's model menu as PRICED entries for /backends (#63).
+
+    Each entry is {id, input_per_mtok, output_per_mtok} — the id plus its per-Mtok price pair (None
+    when the id isn't in the price table). The live list (list_models) is only fetched for a PRESENT
+    backend; for an absent one we don't hit the network — we use the curated ids (still priced) so
+    the menu is informative without a credential. list_models never raises and caches per-process."""
+    ids = list_models(backend, settings) if present else CURATED_MODELS.get(backend, [])
+    menu: list[dict] = []
+    for mid in ids:
+        price = pricing.price_for(mid)
+        menu.append({
+            "id": mid,
+            "input_per_mtok": price[0] if price else None,
+            "output_per_mtok": price[1] if price else None,
+        })
+    return menu
+
+
 def available_backends(settings: Settings = SETTINGS) -> dict:
-    """Describe the backend menu for the runtime selector (#58): the ACTIVE {backend, model} plus,
-    for each known backend, whether it's present on this host and its curated model list. The UI
-    uses `present` to show only backends that will work, and `models` to seed the model dropdown."""
+    """Describe the backend menu for the runtime selector (#58, #63): the ACTIVE {backend, model}
+    plus, for each known backend, whether it's present on this host and its model list.
+
+    Each `models` entry is now a PRICED dict {id, input_per_mtok, output_per_mtok} (#63), not a bare
+    string: for a PRESENT backend the ids come from the provider's live `models.list()` (cached
+    per-process, so newer ids incl. gpt-5.x appear); for an absent one they're the curated fallback.
+    The UI uses `present` to show only backends that will work, and `models` to seed + label the
+    model dropdown. No LLM *generation* call is ever made here (a live models.list is not a
+    completion), and list_models never raises, so this stays cheap and crash-free."""
     st = backend_status(settings)
     available = [
-        {"backend": b, "present": _backend_present(b), "models": CURATED_MODELS.get(b, [])}
+        {"backend": b, "present": (present := _backend_present(b)),
+         "models": _model_menu(b, present, settings)}
         for b in ("api", "cli", "openai")
     ]
     return {

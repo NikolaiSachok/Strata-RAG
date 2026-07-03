@@ -378,12 +378,18 @@ def chat(req: ChatRequest) -> ChatResponse:
 
 @app.get("/backends")
 def backends() -> dict:
-    """List which LLM backends are available ON THIS HOST + a curated model menu per backend.
+    """List which LLM backends are available ON THIS HOST + a priced model menu per backend.
 
     Powers the UI's runtime selector: `available[].present` filters the dropdown to backends whose
     credential/binary is actually there (api ⇐ ANTHROPIC_API_KEY, openai ⇐ OPENAI_API_KEY, cli ⇐
     the `claude` binary), and `available[].models` seeds the model picker (the UI also allows free
-    text). `active` echoes the currently-serving {backend, model}. Makes NO LLM call — cheap."""
+    text). Each model entry is {id, input_per_mtok, output_per_mtok} so the picker can LABEL a model
+    with its price (#63). `active` echoes the currently-serving {backend, model}.
+
+    For PRESENT backends this may now perform a provider `models.list()` to surface the live catalog
+    (incl. new families like gpt-5.x) — that call is CACHED per-process (polled every sidebar render,
+    so it hits the network at most once) and NEVER raises (any failure degrades to the curated list).
+    It is still NOT an LLM *generation* call, so /backends stays cheap and never 500s."""
     return available_backends()
 
 
