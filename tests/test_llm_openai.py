@@ -23,6 +23,10 @@ class _Completions:
         self._sink["kwargs"] = kwargs
         if self._sink.get("raise"):
             raise RuntimeError("upstream boom")
+        reject = self._sink.get("reject")
+        if reject and reject in kwargs:
+            # mimic OpenAI's 400 for the wrong token-limit param (e.g. gpt-5.x rejecting max_tokens)
+            raise RuntimeError(f"Unsupported parameter: '{reject}' is not supported with this model.")
         return _Resp("hello from the model")
 
 
@@ -48,7 +52,18 @@ def test_openai_sends_system_then_user(fake_openai):
         {"role": "system", "content": "SYS"},
         {"role": "user", "content": "PROMPT"},
     ]
-    assert kw["max_tokens"] == 1024
+    # modern token param is tried first and accepted by the (permissive) fake
+    assert kw.get("max_completion_tokens") == 1024
+
+
+def test_openai_falls_back_to_max_tokens(fake_openai):
+    # a model/endpoint that rejects max_completion_tokens must transparently fall back to max_tokens
+    fake_openai["reject"] = "max_completion_tokens"
+    backend = OpenAIBackend("older-compat-model")
+    out = backend.complete("SYS", "PROMPT")
+    assert out == "hello from the model"
+    assert fake_openai["kwargs"].get("max_tokens") == 1024
+    assert backend._token_param == "max_tokens"  # winner is cached for later calls
 
 
 def test_openai_base_url_override(fake_openai, monkeypatch):

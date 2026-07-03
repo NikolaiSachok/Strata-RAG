@@ -166,23 +166,37 @@ class OpenAIBackend:
         base_url = os.environ.get("RAGEVAL_OPENAI_BASE_URL", "").strip() or None
         self.client = openai.OpenAI(base_url=base_url) if base_url else openai.OpenAI()
         self.model = model
+        # Which token-limit param this model wants — discovered on the first call, then reused.
+        # Newer OpenAI models (gpt-5.x, o-series) reject `max_tokens` and require
+        # `max_completion_tokens`; older models and many OpenAI-compatible servers only accept
+        # `max_tokens`. Neither is universal, so we adapt instead of hard-coding one.
+        self._token_param: str | None = None
 
     def complete(self, system: str, prompt: str, max_tokens: int = 1024) -> str:
-        # Standard chat-completions shape: a system message + a user message. (Reasoning models such
-        # as o1/o3 that reject a system role or the `max_tokens` param are out of scope here.)
-        try:
-            resp = self.client.chat.completions.create(
-                model=self.model,
-                max_tokens=max_tokens,
-                messages=[
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": prompt},
-                ],
-            )
-        except Exception as e:  # noqa: BLE001 - normalise to one error type
-            raise LLMError(f"OpenAI API call failed: {e}") from e
-        content = resp.choices[0].message.content if resp.choices else None
-        return (content or "").strip()
+        messages = [
+            {"role": "system", "content": system},
+            {"role": "user", "content": prompt},
+        ]
+        # Try the known-good param; on the very first call, try the modern one then fall back — but
+        # ONLY when the error is specifically that the token param is unsupported (anything else is a
+        # real failure we must not mask behind a retry).
+        candidates = [self._token_param] if self._token_param else ["max_completion_tokens", "max_tokens"]
+        last_err: Exception | None = None
+        for pname in candidates:
+            try:
+                resp = self.client.chat.completions.create(
+                    model=self.model, messages=messages, **{pname: max_tokens}
+                )
+            except Exception as e:  # noqa: BLE001 - normalise to one error type
+                last_err = e
+                msg = str(e).lower()
+                if "unsupported" in msg and ("max_tokens" in msg or "max_completion_tokens" in msg):
+                    continue  # wrong token param for this model → try the other
+                raise LLMError(f"OpenAI API call failed: {e}") from e
+            self._token_param = pname  # remember the winner so later calls don't re-probe
+            content = resp.choices[0].message.content if resp.choices else None
+            return (content or "").strip()
+        raise LLMError(f"OpenAI API call failed: {last_err}")
 
 
 class CliBackend:
