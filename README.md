@@ -69,8 +69,10 @@ indexed engine
    │  dispatch.py      ── run the chosen engine + attach a routing block (single-shot)
    │  agent.py         ── multi-turn ReAct loop: chain semantic + aggregation tools → composed answer
    ▼
-{answer, sources, eval, routing}            ←── api.py  POST /ask   (single-shot router)
-{answer, sources, trajectory, eval, …}      ←── api.py  POST /chat  (multi-turn agent)
+{answer, sources, eval, routing, usage}     ←── api.py  POST /ask   (single-shot router)
+{answer, sources, trajectory, eval, usage…} ←── api.py  POST /chat  (multi-turn agent)
+{active, available[]}                        ←── api.py  GET  /backends  (runtime selector menu)
+{backend, model}                            ←── api.py  POST /config    (hot-swap the LLM)
 ```
 
 | File | What it teaches |
@@ -90,7 +92,8 @@ indexed engine
 | `router.py` / `dispatch.py` | The **query router**: classify each question (rule pre-filter, then an LLM classifier) into semantic / aggregation / lookup / hybrid, run the chosen engine, and attach a **transparent routing block**. |
 | `aggregate.py` | The **templated-intent executor** over the sidecar — *text-to-intent, not text-to-SQL*: the LLM proposes a structured intent, vetted templates + a column whitelist enforce it (read-only, parameterised). |
 | `agent.py` | The **agentic chatbot**: a multi-turn **ReAct loop** exposing two tools (`semantic_search`, `query_metadata`) the model can **chain** to decompose a compound question; guardrails wrap every untrusted hop; returns the **trajectory**. |
-| `api.py` / `llm.py` / `config.py` | FastAPI service (`POST /ask`, `POST /chat`); dual Anthropic backend (API key **or** `claude` CLI); all tunables in one env-overridable place. |
+| `api.py` / `llm.py` / `config.py` | FastAPI service (`POST /ask`, `POST /chat`); three interchangeable backends (Anthropic API key, `claude` CLI, or any OpenAI-compatible endpoint) selectable at **runtime** via `GET /backends` + `POST /config` (hot-swap the LLM, no pipeline rebuild); all tunables in one env-overridable place. |
+| `usage.py` / `pricing.py` | **Cost/telemetry** without touching `complete()`'s signature: a **contextvar accumulator** (`usage.collect()`) sums per-call tokens across a whole multi-call turn, and an approximate **price table** turns tokens into a dollar estimate for the metered backends (the CLI reports its own subscription-equivalent figure). Every `/ask` + `/chat` response carries a `usage` block; the UI shows per-answer + running-session totals. |
 
 ---
 

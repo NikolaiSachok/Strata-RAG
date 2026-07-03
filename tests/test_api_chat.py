@@ -189,6 +189,129 @@ def test_chat_output_guard_fires(sidecar):
 # /ask still works unchanged
 # ===========================================================================
 
+# ===========================================================================
+# /chat usage block (#61)
+# ===========================================================================
+
+def test_chat_carries_usage_block(sidecar, monkeypatch):
+    """A /chat turn's response must include a `usage` block summarising the token/cost of every
+    complete() call in the turn. We record a call from inside the scripted LLM so the accumulator
+    (opened by the handler's `with usage.collect()`) captures it."""
+    from rageval import usage
+
+    class RecordingLLM:
+        """A scripted LLM that ALSO records a CallUsage per complete() — mimicking a real backend
+        reporting tokens into the ambient accumulator inside the handler's collect() scope."""
+        name = "api"
+
+        def __init__(self, script):
+            self._script = list(script)
+            self.calls = []
+
+        def complete(self, system, prompt, max_tokens=600):
+            self.calls.append(prompt)
+            idx = min(len(self.calls) - 1, len(self._script) - 1)
+            item = self._script[idx]
+            usage.record(usage.CallUsage(backend="api", model="claude-sonnet-4",
+                                         input_tokens=100, output_tokens=20, cost_usd=0.001))
+            return json.dumps(item) if isinstance(item, dict) else str(item)
+
+    llm = RecordingLLM([
+        _tool("semantic_search", {"query": "playful apps"}),
+        _final("Alpha feels playful [1]."),
+    ])
+    with _client_with(llm) as client:
+        resp = client.post("/chat", json={"question": "which apps feel playful?"})
+    assert resp.status_code == 200
+    u = resp.json()["usage"]
+    assert u is not None
+    # At least the two agent-loop calls were recorded (compose/judge stubs may add more).
+    assert u["n_calls"] >= 2
+    assert u["input_tokens"] >= 200
+    assert u["output_tokens"] >= 40
+    assert u["cost_usd"] == pytest.approx(0.001 * u["n_calls"])
+    assert u["backend"] == "api"
+
+
+# ===========================================================================
+# /backends + /config (#58)
+# ===========================================================================
+
+def test_backends_filters_by_availability(sidecar, monkeypatch):
+    """/backends reports each known backend's presence from the host credentials/binary. With no
+    keys and no claude binary, none are present; setting ANTHROPIC_API_KEY flips `api` to present."""
+    import shutil as _shutil
+
+    from rageval import llm as _llm
+
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setattr(_llm.shutil, "which", lambda _n: None)  # no claude binary
+
+    llm = ScriptedLLM([_final("x")])
+    with _client_with(llm) as client:
+        body = client.get("/backends").json()
+    present = {b["backend"]: b["present"] for b in body["available"]}
+    assert present == {"api": False, "cli": False, "openai": False}
+    # Each backend carries a curated (non-empty) model menu regardless of presence.
+    assert all(b["models"] for b in body["available"])
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
+    with _client_with(llm) as client:
+        body = client.get("/backends").json()
+    present = {b["backend"]: b["present"] for b in body["available"]}
+    assert present["api"] is True
+    assert present["cli"] is False
+
+
+def test_config_valid_switch_rebuilds_only_llm(sidecar, monkeypatch):
+    """POST /config with an available backend hot-swaps the llm onto pipeline/judge/agent WITHOUT
+    rebuilding the heavy pipeline (we assert the pipeline OBJECT is the same instance) and returns
+    the new active {backend, model}."""
+    from rageval import api as _api
+
+    class FakeLLM:
+        name = "api"
+
+        def __init__(self, model):
+            self.model = model
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
+    # Patch the factory the handler calls so no real backend is constructed.
+    monkeypatch.setattr(_api, "get_llm", lambda settings: FakeLLM(settings.model))
+
+    llm = ScriptedLLM([_final("x")])
+    with _client_with(llm) as client:
+        pipe_before = _api.state.pipeline
+        resp = client.post("/config", json={"backend": "api", "model": "claude-opus-4-8"})
+        assert resp.status_code == 200
+        assert resp.json() == {"backend": "api", "model": "claude-opus-4-8"}
+        # The HEAVY pipeline object is the SAME instance — only its .llm was swapped.
+        assert _api.state.pipeline is pipe_before
+        assert _api.state.pipeline.llm.model == "claude-opus-4-8"
+        assert _api.state.judge.llm.model == "claude-opus-4-8"
+        assert _api.state.agent.llm.model == "claude-opus-4-8"
+
+
+def test_config_unavailable_backend_is_400(sidecar, monkeypatch):
+    """Selecting a backend whose credential/binary is absent → a clean 400 with a reason, no crash.
+    Here we ask for `openai` with no OPENAI_API_KEY; the real factory raises LLMError → 400."""
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    llm = ScriptedLLM([_final("x")])
+    with _client_with(llm) as client:
+        resp = client.post("/config", json={"backend": "openai", "model": "gpt-4o"})
+    assert resp.status_code == 400
+    assert "OPENAI_API_KEY" in resp.json()["detail"]
+
+
+def test_config_unknown_backend_is_400(sidecar):
+    llm = ScriptedLLM([_final("x")])
+    with _client_with(llm) as client:
+        resp = client.post("/config", json={"backend": "banana", "model": "x"})
+    assert resp.status_code == 400
+    assert "banana" in resp.json()["detail"]
+
+
 def test_ask_still_works(sidecar):
     # /ask uses dispatch() (the #4 single-shot router), NOT the agent. A meaning question with no
     # aggregation phrasing and no LLM route slots is served by the semantic path (the StubPipeline),

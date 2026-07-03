@@ -320,3 +320,130 @@ def test_shape_health_marks_unreachable_index():
 def test_shape_health_none_when_absent():
     assert ui.shape_health(None) is None
     assert ui.shape_health({}) is None
+
+
+# ===========================================================================
+# Usage + cost shaping (#61)
+# ===========================================================================
+
+USAGE_BODY = {
+    "n_calls": 3, "input_tokens": 1500, "output_tokens": 300,
+    "cost_usd": 0.006, "backend": "api", "model": "claude-sonnet-4",
+    "calls": [{"input_tokens": 500, "output_tokens": 100}],
+}
+
+
+def test_shape_usage_reads_block():
+    u = ui.shape_usage({"usage": USAGE_BODY})
+    assert u["present"] is True
+    assert u["n_calls"] == 3
+    assert u["input_tokens"] == 1500
+    assert u["output_tokens"] == 300
+    assert u["cost_usd"] == 0.006
+    assert u["cost_str"].startswith("$0.006")
+
+
+def test_shape_usage_cli_cost_labels_subscription():
+    body = {"usage": {**USAGE_BODY, "backend": "cli", "cost_usd": 0.006}}
+    u = ui.shape_usage(body)
+    assert "subscription" in u["cost_str"]
+    assert "not billed per request" in u["cost_str"]
+
+
+def test_shape_usage_none_cost_reads_unavailable():
+    body = {"usage": {**USAGE_BODY, "cost_usd": None}}
+    u = ui.shape_usage(body)
+    assert "unavailable" in u["cost_str"]
+
+
+def test_shape_usage_absent_block_is_not_present():
+    u = ui.shape_usage({"answer": "hi"})
+    assert u["present"] is False
+    assert u["n_calls"] == 0
+
+
+def test_shape_response_includes_usage():
+    body = {**CHAT_BODY, "usage": USAGE_BODY}
+    v = ui.shape_response(body)
+    assert v["usage"]["present"] is True
+    assert v["usage"]["n_calls"] == 3
+
+
+def test_add_usage_to_total_accumulates():
+    total = {"n_calls": 0, "input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0, "cost_known": True}
+    total = ui.add_usage_to_total(total, ui.shape_usage({"usage": USAGE_BODY}))
+    total = ui.add_usage_to_total(total, ui.shape_usage({"usage": USAGE_BODY}))
+    assert total["n_calls"] == 6
+    assert total["input_tokens"] == 3000
+    assert total["cost_usd"] == pytest.approx(0.012)
+    assert total["cost_known"] is True
+
+
+def test_add_usage_to_total_unknown_cost_poisons_total():
+    total = {"n_calls": 0, "input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0, "cost_known": True}
+    total = ui.add_usage_to_total(total, ui.shape_usage({"usage": USAGE_BODY}))
+    total = ui.add_usage_to_total(
+        total, ui.shape_usage({"usage": {**USAGE_BODY, "cost_usd": None}}))
+    # Once a turn is unpriceable the running cost is None (honest) — but tokens still sum.
+    assert total["cost_usd"] is None
+    assert total["cost_known"] is False
+    assert total["input_tokens"] == 3000
+    # And a later priced turn does NOT resurrect a bogus number.
+    total = ui.add_usage_to_total(total, ui.shape_usage({"usage": USAGE_BODY}))
+    assert total["cost_usd"] is None
+
+
+def test_shape_session_total_line():
+    total = {"n_calls": 6, "input_tokens": 3000, "output_tokens": 600, "cost_usd": 0.012,
+             "cost_known": True}
+    line = ui.shape_session_total(total)
+    assert "6 calls" in line
+    assert "3000 in" in line
+    assert "$0.012" in line
+
+
+def test_shape_session_total_na_when_unknown():
+    total = {"n_calls": 6, "input_tokens": 3000, "output_tokens": 600, "cost_usd": None,
+             "cost_known": False}
+    assert "n/a" in ui.shape_session_total(total)
+
+
+# ===========================================================================
+# Backend selector shaping (#58)
+# ===========================================================================
+
+BACKENDS_BODY = {
+    "active": {"backend": "cli", "model": "claude-opus-4-8"},
+    "available": [
+        {"backend": "api", "present": False, "models": ["claude-opus-4-8"]},
+        {"backend": "cli", "present": True, "models": ["claude-opus-4-8", "claude-sonnet-4-5"]},
+        {"backend": "openai", "present": False, "models": ["gpt-4o"]},
+    ],
+}
+
+
+def test_shape_backends_filters_present():
+    b = ui.shape_backends(BACKENDS_BODY)
+    assert b["present"] == ["cli"]
+    assert b["models"]["cli"] == ["claude-opus-4-8", "claude-sonnet-4-5"]
+    assert b["active_backend"] == "cli"
+    assert b["active_model"] == "claude-opus-4-8"
+
+
+def test_shape_backends_tolerates_none():
+    b = ui.shape_backends(None)
+    assert b["present"] == []
+    assert b["active_backend"] is None
+
+
+def test_call_get_json_returns_none_on_failure():
+    def boom(*a, **k):
+        raise ConnectionError("down")
+    assert ui.call_get_json(boom, "http://localhost:8000/backends") is None
+
+
+def test_call_post_json_raises_apierror_on_failure():
+    def boom(*a, **k):
+        raise ConnectionError("refused")
+    with pytest.raises(ui.APIError):
+        ui.call_post_json(boom, "http://localhost:8000/config", {"backend": "api", "model": "x"})

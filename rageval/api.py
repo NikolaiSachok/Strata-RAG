@@ -20,17 +20,19 @@ lifespan handler.
 
 from __future__ import annotations
 
+import dataclasses
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field, field_validator
 
+from . import usage
 from .agent import ChatAgent, Turn
 from .config import Settings
 from .dispatch import dispatch
 from .eval import EvalResult, Judge
 from .generate import RagPipeline
-from .llm import LLMError, backend_status
+from .llm import LLMError, available_backends, backend_status, get_llm
 from .retrieve import CollectionMissingError
 
 # ---------------------------------------------------------------------------
@@ -94,6 +96,25 @@ class RoutingModel(BaseModel):
     fell_back: bool = False
 
 
+class UsageModel(BaseModel):
+    """Per-request LLM token/cost accounting (issue #61). A `/chat` or `/ask` turn makes MANY
+    `complete()` calls (agent loop + compose + judge); this is their sum plus a per-call breakdown.
+
+    `cost_usd` is optional: None means "cost unknown" (an unpriced model on a metered backend, or a
+    turn with an unpriceable call). For the CLI backend the cost is the CLI's own *equivalent*
+    figure (the flat-rate subscription isn't billed per request). `extra=allow` keeps the per-call
+    dicts forward-compatible."""
+    model_config = {"extra": "allow"}
+
+    n_calls: int
+    input_tokens: int
+    output_tokens: int
+    cost_usd: float | None = None
+    backend: str = ""
+    model: str = ""
+    calls: list[dict] = Field(default_factory=list)
+
+
 class AskResponse(BaseModel):
     """What POST /ask returns: the grounded answer, its cited sources, the judge's verdict,
     the guardrail report, AND the routing decision — RAG with a quality gate, an injection-defense
@@ -104,6 +125,7 @@ class AskResponse(BaseModel):
     eval: EvalModel
     guardrail: GuardrailModel
     routing: RoutingModel | None = None
+    usage: UsageModel | None = None
 
 
 # ---- /chat (issue #5): the multi-turn agent over the router ----------------
@@ -169,6 +191,15 @@ class ChatResponse(BaseModel):
     routing: dict
     eval: EvalModel
     guardrail: GuardrailModel
+    usage: UsageModel | None = None
+
+
+# ---- /config (issue #58): runtime backend + model selection ----------------
+
+class ConfigRequest(BaseModel):
+    """The POST /config body: switch the ACTIVE generation backend and/or model at runtime."""
+    backend: str = Field(..., description="'api' | 'cli' | 'openai'.")
+    model: str = Field(..., min_length=1, description="Provider model id for the chosen backend.")
 
 
 # ---------------------------------------------------------------------------
@@ -234,11 +265,14 @@ def health() -> dict:
         indexed = count(get_client(s), s)
     except Exception:  # noqa: BLE001 — Qdrant may be down; health must still answer
         indexed = -1
+    # Report the LIVE pipeline's settings when it exists so a runtime /config switch (#58) is
+    # reflected here (active_backend/model), falling back to env-loaded defaults before startup.
+    llm_settings = getattr(state.pipeline, "settings", None) or Settings.load()
     return {
         "status": "ok",
         "collection": collection,
         "chunks_indexed": indexed,  # -1 = Qdrant unreachable
-        "llm": backend_status(),
+        "llm": backend_status(llm_settings),
         "pipeline_ready": state.pipeline is not None,
     }
 
@@ -263,8 +297,10 @@ def ask(req: AskRequest) -> AskResponse:
         # ROUTE → run the chosen engine (semantic / aggregation / lookup / hybrid). The router
         # reuses the pipeline's own LLM backend for classification; the answer carries a
         # transparent `routing` block. Semantic-routed questions behave exactly as before.
-        answer = dispatch(req.question, state.pipeline)
-        verdict: EvalResult = state.judge.evaluate(answer)
+        # `usage.collect()` sums the token/cost of every complete() call this request makes (#61).
+        with usage.collect() as calls:
+            answer = dispatch(req.question, state.pipeline)
+            verdict: EvalResult = state.judge.evaluate(answer)
     except LLMError as e:
         raise HTTPException(status_code=502, detail=f"LLM backend error: {e}") from e
 
@@ -276,6 +312,7 @@ def ask(req: AskRequest) -> AskResponse:
         eval=verdict.to_dict(),  # type: ignore[arg-type]  (validated by EvalModel)
         guardrail=answer.guardrail.to_dict(),  # type: ignore[arg-type]  (validated by GuardrailModel)
         routing=answer.routing,  # type: ignore[arg-type]  (validated by RoutingModel; None ok)
+        usage=usage.summarize(calls),  # type: ignore[arg-type]  (validated by UsageModel)
     )
 
 
@@ -312,10 +349,14 @@ def chat(req: ChatRequest) -> ChatResponse:
 
     try:
         history = [Turn(role=m.role, content=m.content) for m in req.history]
-        result = state.agent.chat(req.question, history=history)
-        # The agent hands us an Answer (eval_answer) whose context is the gathered evidence, so
-        # the EXISTING judge grades the multi-step answer unchanged.
-        verdict: EvalResult = state.judge.evaluate(result.eval_answer)
+        # `usage.collect()` sums the token/cost of every complete() call in the whole turn — the
+        # agent's ReAct loop + compose calls AND the judge — so the response carries the true cost
+        # of the multi-call turn, not just one call (#61).
+        with usage.collect() as calls:
+            result = state.agent.chat(req.question, history=history)
+            # The agent hands us an Answer (eval_answer) whose context is the gathered evidence, so
+            # the EXISTING judge grades the multi-step answer unchanged.
+            verdict: EvalResult = state.judge.evaluate(result.eval_answer)
     except LLMError as e:
         raise HTTPException(status_code=502, detail=f"LLM backend error: {e}") from e
 
@@ -327,4 +368,72 @@ def chat(req: ChatRequest) -> ChatResponse:
         routing=_agent_routing_summary(result),
         eval=verdict.to_dict(),  # type: ignore[arg-type]  (validated by EvalModel)
         guardrail=result.guardrail.to_dict(),  # type: ignore[arg-type]  (validated by GuardrailModel)
+        usage=usage.summarize(calls),  # type: ignore[arg-type]  (validated by UsageModel)
     )
+
+
+# ---------------------------------------------------------------------------
+# Runtime backend + model selection (issue #58).
+# ---------------------------------------------------------------------------
+
+@app.get("/backends")
+def backends() -> dict:
+    """List which LLM backends are available ON THIS HOST + a curated model menu per backend.
+
+    Powers the UI's runtime selector: `available[].present` filters the dropdown to backends whose
+    credential/binary is actually there (api ⇐ ANTHROPIC_API_KEY, openai ⇐ OPENAI_API_KEY, cli ⇐
+    the `claude` binary), and `available[].models` seeds the model picker (the UI also allows free
+    text). `active` echoes the currently-serving {backend, model}. Makes NO LLM call — cheap."""
+    return available_backends()
+
+
+@app.post("/config")
+def config(req: ConfigRequest) -> dict:
+    """Switch the ACTIVE generation backend and/or model at runtime (issue #58).
+
+    GLOBAL SWITCH — this changes the backend for the WHOLE server, not per-client. That's fine for
+    the single-user demo this UI targets; it is NOT safe for a shared multi-tenant deployment (one
+    user's switch would change everyone's backend). Documented here so the boundary is explicit.
+
+    We do NOT rebuild the heavy pipeline (embedder + reranker + vector store — seconds to load and
+    unrelated to the LLM). We rebuild ONLY the llm: construct the requested backend via the llm
+    factory using a COPY of settings with `llm_backend`/`model` overridden, then reassign it onto
+    the live pipeline + judge. The agent reads `pipeline.llm` at call time, so it picks up the new
+    backend with no rebuild. Availability is validated first (unavailable → 400 with a clear
+    reason); any construction/other failure is guarded → 400/500, never a server crash."""
+    if state.pipeline is None or state.judge is None:
+        raise HTTPException(status_code=503,
+                            detail="No pipeline is loaded; cannot switch the LLM backend.")
+
+    backend = (req.backend or "").strip().lower()
+    if backend not in ("api", "cli", "openai"):
+        raise HTTPException(status_code=400,
+                            detail=f"Unknown backend '{req.backend}'. Choose api, cli, or openai.")
+
+    # Build settings overridden to the requested backend+model. `llm_backend` is an explicit choice
+    # here (not "auto"), so get_llm/resolve_backend enforce that backend's credential/binary and
+    # raise a precise LLMError if it's absent — which we surface as a clean 400.
+    base = getattr(state.pipeline, "settings", None) or Settings.load()
+    new_settings = dataclasses.replace(base, llm_backend=backend, model=req.model.strip())
+
+    try:
+        new_llm = get_llm(new_settings)
+    except LLMError as e:
+        # Unavailable credential/binary, or a bad model the factory rejected → the user's fault,
+        # not a server fault: 400 with the precise, actionable reason.
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except Exception as e:  # noqa: BLE001 — any unexpected build failure must not crash the server
+        raise HTTPException(status_code=500,
+                            detail=f"Failed to switch backend: {e}") from e
+
+    # Hot-swap the llm onto the live objects. The pipeline/judge keep all their heavy state; only
+    # the (cheap) LLM handle changes. The agent uses pipeline.llm at call time, so no agent rebuild.
+    state.pipeline.llm = new_llm
+    state.judge.llm = new_llm
+    if state.agent is not None:
+        state.agent.llm = new_llm  # the agent cached pipeline.llm at construction; refresh it
+    # Also update the live pipeline's settings snapshot so /health reflects the new backend/model
+    # (Settings is frozen, but the pipeline object holding it is not — we swap in the new snapshot).
+    state.pipeline.settings = new_settings
+
+    return {"backend": new_llm.name, "model": new_settings.model}
