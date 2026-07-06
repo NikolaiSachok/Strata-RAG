@@ -672,10 +672,15 @@ def main() -> None:  # pragma: no cover — Streamlit glue, exercised manually, 
             {"role": "user", "content": question},
             {"role": "assistant", "view": view},
         ]
-        # Fold this turn's usage into the running session total (#61) so the sidebar reflects it on
-        # the next rerun.
+        # Fold this turn's usage into the running session total (#61).
         st.session_state["usage_total"] = add_usage_to_total(
             st.session_state.get("usage_total", {}), view["usage"])
+        # The session-total line in the sidebar was already rendered at the TOP of this run, BEFORE
+        # this turn was folded in — so without a rerun it would lag one turn behind (the just-asked
+        # question appears to not count, and a mid-conversation backend switch looks like it never
+        # registered). Rerun so the sidebar re-renders with the updated total. Safe: on the rerun
+        # `st.chat_input` is empty, so this block doesn't re-run (no double LLM call, no double fold).
+        st.rerun()
 
 
 if __name__ == "__main__":  # pragma: no cover
