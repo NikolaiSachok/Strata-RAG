@@ -390,7 +390,12 @@ def backends() -> dict:
     (incl. new families like gpt-5.x) — that call is CACHED per-process (polled every sidebar render,
     so it hits the network at most once) and NEVER raises (any failure degrades to the curated list).
     It is still NOT an LLM *generation* call, so /backends stays cheap and never 500s."""
-    return available_backends()
+    # Report against the LIVE pipeline settings (mirrors /health) so `active` reflects a runtime
+    # /config switch. Using the module-global default here instead would freeze `active` on the
+    # STARTUP backend — the UI would then show the wrong "currently serving" and a switch would look
+    # like a no-op even though it took effect.
+    llm_settings = getattr(state.pipeline, "settings", None) or Settings.load()
+    return available_backends(llm_settings)
 
 
 @app.post("/config")

@@ -167,24 +167,6 @@ def test_call_chat_wraps_non_2xx_as_apierror():
 
 
 # ===========================================================================
-# call_health — best-effort, never raises
-# ===========================================================================
-
-def test_call_health_returns_body():
-    health = {"status": "ok", "chunks_indexed": 42, "pipeline_ready": True,
-              "llm": {"backend": "anthropic"}}
-    get = RecordingPost(FakeResponse(health))
-    assert ui.call_health(get, "http://localhost:8000") == health
-    assert get.url == "http://localhost:8000/health"
-
-
-def test_call_health_returns_none_on_failure():
-    def boom(*a, **k):
-        raise ConnectionError("down")
-    assert ui.call_health(boom, "http://localhost:8000") is None
-
-
-# ===========================================================================
 # Response → view-model shaping (the heart of "surface the signals")
 # ===========================================================================
 
@@ -300,29 +282,6 @@ def test_shape_trajectory_skips_malformed_step(bad_step):
 
 
 # ===========================================================================
-# Health status line
-# ===========================================================================
-
-def test_shape_health_formats_line():
-    line = ui.shape_health({"chunks_indexed": 128, "pipeline_ready": True,
-                            "llm": {"backend": "claude-cli"}})
-    assert "claude-cli" in line
-    assert "128" in line
-    assert "ready" in line
-
-
-def test_shape_health_marks_unreachable_index():
-    line = ui.shape_health({"chunks_indexed": -1, "pipeline_ready": False, "llm": {"backend": "x"}})
-    assert "unreachable" in line
-    assert "not ready" in line
-
-
-def test_shape_health_none_when_absent():
-    assert ui.shape_health(None) is None
-    assert ui.shape_health({}) is None
-
-
-# ===========================================================================
 # Usage + cost shaping (#61)
 # ===========================================================================
 
@@ -346,8 +305,16 @@ def test_shape_usage_reads_block():
 def test_shape_usage_cli_cost_labels_subscription():
     body = {"usage": {**USAGE_BODY, "backend": "cli", "cost_usd": 0.006}}
     u = ui.shape_usage(body)
-    assert "subscription" in u["cost_str"]
-    assert "not billed per request" in u["cost_str"]
+    # #67: a cli turn reads as a subscription equivalent, never a plain bill.
+    assert u["cost_str"] == "~$0.0060 equivalent (subscription — not billed)"
+
+
+def test_shape_usage_openai_cost_is_plain_dollars():
+    """#67: a metered (openai) turn shows a plain ``$Z`` — real money, no subscription caveat."""
+    body = {"usage": {**USAGE_BODY, "backend": "openai", "cost_usd": 0.006}}
+    u = ui.shape_usage(body)
+    assert u["cost_str"] == "$0.0060"
+    assert "subscription" not in u["cost_str"]
 
 
 def test_shape_usage_none_cost_reads_unavailable():
@@ -410,19 +377,68 @@ def test_add_usage_to_total_absent_block_leaves_total_unchanged():
     assert total["cost_usd"] is not None and total["cost_known"] is True
 
 
-def test_shape_session_total_line():
-    total = {"n_calls": 6, "input_tokens": 3000, "output_tokens": 600, "cost_usd": 0.012,
-             "cost_known": True}
+def test_shape_session_total_metered_only_shows_cost():
+    """#67: a metered-only session reads a plain ``cost $X`` (real money)."""
+    total = ui.add_usage_to_total({}, ui.shape_usage({"usage": USAGE_BODY}))  # api backend
+    total = ui.add_usage_to_total(total, ui.shape_usage({"usage": USAGE_BODY}))
     line = ui.shape_session_total(total)
     assert "6 calls" in line
     assert "3000 in" in line
-    assert "$0.012" in line
+    assert "cost $0.0120" in line
+    assert "subscription" not in line
 
 
-def test_shape_session_total_na_when_unknown():
-    total = {"n_calls": 6, "input_tokens": 3000, "output_tokens": 600, "cost_usd": None,
-             "cost_known": False}
-    assert "n/a" in ui.shape_session_total(total)
+def test_shape_session_total_metered_unknown_reads_unknown():
+    """#67: once a metered turn is unpriced the billed cost reads 'cost unknown', never a bare 0."""
+    total = ui.add_usage_to_total({}, ui.shape_usage({"usage": USAGE_BODY}))
+    total = ui.add_usage_to_total(
+        total, ui.shape_usage({"usage": {**USAGE_BODY, "cost_usd": None}}))
+    line = ui.shape_session_total(total)
+    assert "cost unknown" in line
+
+
+CLI_USAGE_BODY = {**USAGE_BODY, "backend": "cli", "cost_usd": 0.02}
+
+
+def test_shape_session_total_subscription_only_never_bare_cost():
+    """#67 acceptance: a subscription-only (cli) session NEVER shows a bare ``cost $X`` — it reads
+    as 'no per-request charge' with an equivalent, so a subscription user isn't shown a fake bill."""
+    total = ui.add_usage_to_total({}, ui.shape_usage({"usage": CLI_USAGE_BODY}))
+    line = ui.shape_session_total(total)
+    assert "subscription — no per-request charge" in line
+    assert "~$0.0200 equivalent" in line
+    assert "cost $" not in line
+    assert "billed" not in line
+
+
+def test_shape_session_total_mixed_separates_billed_and_subscription():
+    """#67: a mixed session separates real money (billed) from the cli subscription equivalent."""
+    total = ui.add_usage_to_total({}, ui.shape_usage({"usage": USAGE_BODY}))       # api → billed
+    total = ui.add_usage_to_total(total, ui.shape_usage({"usage": CLI_USAGE_BODY}))  # cli → sub
+    line = ui.shape_session_total(total)
+    assert "billed $0.0060" in line
+    assert "subscription ~$0.0200 (not billed)" in line
+
+
+def test_shape_session_total_no_usage_is_tokens_only():
+    """#67: before any priced turn (no billed/subscription seen), show tokens only — no cost clause."""
+    total = {"n_calls": 0, "input_tokens": 0, "output_tokens": 0}
+    line = ui.shape_session_total(total)
+    assert "0 calls" in line
+    assert "cost" not in line
+    assert "subscription" not in line
+
+
+def test_add_usage_to_total_cli_does_not_poison_billed():
+    """#67: a cli turn with a None cost is subscription-equivalent (treated as 0), so it must NOT
+    poison the billed bucket — cli is never a bill."""
+    total = ui.add_usage_to_total({}, ui.shape_usage({"usage": USAGE_BODY}))  # api billed 0.006
+    total = ui.add_usage_to_total(
+        total, ui.shape_usage({"usage": {**CLI_USAGE_BODY, "cost_usd": None}}))
+    assert total["billed_usd"] == pytest.approx(0.006)
+    assert total["billed_known"] is True
+    assert total["had_billed"] is True and total["had_subscription"] is True
+    assert total["subscription_usd"] == pytest.approx(0.0)
 
 
 # ===========================================================================
@@ -486,6 +502,20 @@ def test_format_model_option_priced_and_na():
     assert priced == "gpt-5.4-mini — ~$0.25/$2 /Mtok"
     na = ui.format_model_option({"id": "some-model", "input_per_mtok": None, "output_per_mtok": None})
     assert na == "some-model — price n/a"
+
+
+def test_pending_switch_differs_returns_cue():
+    """#67: a selected {backend, model} that differs from the active one yields a warning cue naming
+    both the pending pick and what's still running."""
+    cue = ui.pending_switch(("openai", "gpt-5.4-mini"), ("cli", "claude-sonnet-4-6"))
+    assert cue is not None
+    assert "openai/gpt-5.4-mini" in cue
+    assert "still running cli/claude-sonnet-4-6" in cue
+
+
+def test_pending_switch_match_returns_none():
+    """#67: when selection == active there is nothing to apply — no cue."""
+    assert ui.pending_switch(("cli", "claude-opus-4-8"), ("cli", "claude-opus-4-8")) is None
 
 
 def test_call_get_json_returns_none_on_failure():

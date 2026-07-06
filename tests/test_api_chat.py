@@ -301,6 +301,24 @@ def test_backends_absent_backend_does_not_fetch_live_list(sidecar, monkeypatch):
     assert gpt4o["input_per_mtok"] == 2.50
 
 
+def test_backends_active_reflects_runtime_config_switch(sidecar, monkeypatch):
+    """/backends.active must track a runtime /config switch (mirroring /health), NOT stay frozen on
+    the startup backend — otherwise the UI's 'currently serving' is wrong and Apply looks like a
+    no-op even though it took effect (the exact bug reported)."""
+    from rageval import llm as _llm
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
+    # Avoid a real anthropic models.list() network call for the now-present `api` backend.
+    monkeypatch.setattr(_llm, "list_models",
+                        lambda backend, settings=_llm.SETTINGS: ["claude-haiku-4-5"])
+    llm = ScriptedLLM([_final("x")])
+    with _client_with(llm) as client:
+        assert client.post("/config", json={"backend": "api", "model": "claude-haiku-4-5"}
+                           ).status_code == 200
+        active = client.get("/backends").json()["active"]
+    assert active == {"backend": "api", "model": "claude-haiku-4-5"}
+
+
 def test_config_valid_switch_rebuilds_only_llm(sidecar, monkeypatch):
     """POST /config with an available backend hot-swaps the llm onto pipeline/judge/agent WITHOUT
     rebuilding the heavy pipeline (we assert the pipeline OBJECT is the same instance) and returns
