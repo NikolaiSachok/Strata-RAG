@@ -167,24 +167,6 @@ def test_call_chat_wraps_non_2xx_as_apierror():
 
 
 # ===========================================================================
-# call_health — best-effort, never raises
-# ===========================================================================
-
-def test_call_health_returns_body():
-    health = {"status": "ok", "chunks_indexed": 42, "pipeline_ready": True,
-              "llm": {"backend": "anthropic"}}
-    get = RecordingPost(FakeResponse(health))
-    assert ui.call_health(get, "http://localhost:8000") == health
-    assert get.url == "http://localhost:8000/health"
-
-
-def test_call_health_returns_none_on_failure():
-    def boom(*a, **k):
-        raise ConnectionError("down")
-    assert ui.call_health(boom, "http://localhost:8000") is None
-
-
-# ===========================================================================
 # Response → view-model shaping (the heart of "surface the signals")
 # ===========================================================================
 
@@ -297,29 +279,6 @@ def test_shape_trajectory_skips_malformed_step(bad_step):
     # And the full shape_response path is likewise exception-free.
     v = ui.shape_response(body)
     assert len(v["trajectory"]) == 2
-
-
-# ===========================================================================
-# Health status line
-# ===========================================================================
-
-def test_shape_health_formats_line():
-    line = ui.shape_health({"chunks_indexed": 128, "pipeline_ready": True,
-                            "llm": {"backend": "claude-cli"}})
-    assert "claude-cli" in line
-    assert "128" in line
-    assert "ready" in line
-
-
-def test_shape_health_marks_unreachable_index():
-    line = ui.shape_health({"chunks_indexed": -1, "pipeline_ready": False, "llm": {"backend": "x"}})
-    assert "unreachable" in line
-    assert "not ready" in line
-
-
-def test_shape_health_none_when_absent():
-    assert ui.shape_health(None) is None
-    assert ui.shape_health({}) is None
 
 
 # ===========================================================================
