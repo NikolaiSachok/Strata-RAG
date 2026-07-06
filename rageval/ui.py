@@ -684,7 +684,14 @@ def main() -> None:  # pragma: no cover — Streamlit glue, exercised manually, 
                         requests.post, f"{base_url}/config",
                         {"backend": chosen_backend, "model": model},
                     )
-                    st.success(f"Now serving: {result['backend']} · {result['model']}")
+                    # Re-render so the "Active" line + the pending-switch cue read the SWITCHED
+                    # server state immediately. They were read from /backends at the TOP of this run
+                    # — before this click flipped the server — so without a rerun the page shows
+                    # "Now serving openai" and "Active: cli" at the SAME TIME (a one-render lag that
+                    # looks like the switch half-failed). The toast survives the rerun as the
+                    # confirmation; the refreshed Active line + "✓ active" is the durable proof.
+                    st.toast(f"Now serving: {result['backend']} · {result['model']}")
+                    st.rerun()
                 except APIError as e:
                     st.error(str(e))
             st.caption(f"Active: `{backends_view['active_backend']}` · "
