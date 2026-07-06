@@ -322,7 +322,7 @@ def _format_cost(cost: float | None, backend: str) -> str:
     if cost is None:
         return "cost unavailable (model not in price table)"
     if backend == "cli":
-        return f"${cost:.4f} (subscription — not billed per request)"
+        return f"~${cost:.4f} equivalent (subscription — not billed)"
     return f"${cost:.4f}"
 
 
@@ -349,53 +349,96 @@ def shape_usage(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def add_usage_to_total(total: dict[str, Any], usage_view: dict[str, Any]) -> dict[str, Any]:
-    """Fold one answer's usage into the running SESSION total (issue #61), non-mutating.
+    """Fold one answer's usage into the running SESSION total (issue #61, #67), non-mutating.
 
     Returns a NEW total dict so the Streamlit session_state assignment stays explicit (mirrors
-    ``append_turn``). Tokens and call counts always sum. Cost is the honest part: once ANY turn's
-    cost is unknown (None — an unpriced model), the session total's cost becomes None too, because a
-    partial sum would understate the real spend. ``cost_known`` tracks whether every turn so far was
-    priceable.
+    ``append_turn``). Tokens and call counts always sum.
+
+    Cost is kept in TWO buckets, routed by the turn's ``backend`` (#67), because a cli turn's
+    ``cost_usd`` is a flat-rate subscription *equivalent* (no per-request charge), NOT a bill —
+    mixing it into one "cost" figure would present a subscription as money owed:
+      - ``billed_usd`` — real money. Only *metered* backends (``api``/``openai``) add here. The
+        honest None-poisoning lives HERE: once a metered turn is unpriceable (cost None), billed
+        becomes None and ``billed_known`` flips False, because a partial sum understates real spend.
+      - ``subscription_usd`` — the informational cli equivalent. Only ``cli`` turns add here; a None
+        cli cost is treated as 0 (it's never a bill, so it can't poison anything).
+    ``had_billed`` / ``had_subscription`` record which kinds of turn were seen (so the renderer knows
+    which clause to show). The legacy ``cost_usd`` / ``cost_known`` keys are kept for back-compat
+    (they mirror the billed bucket), but the #67 display reads the buckets.
 
     A turn with NO usage block (``present`` False — e.g. an older/degraded server that returned
     ``usage: null``) carries no data to fold, so the running total is returned UNCHANGED. Only a
-    *present* turn whose cost is None (an unpriceable model, handled below) blanks the session cost —
-    absence of data must never be mistaken for "unpriceable" (a data-less turn was otherwise
-    permanently poisoning the session total to n/a)."""
+    *present* metered turn whose cost is None blanks the billed cost — absence of data must never be
+    mistaken for "unpriceable" (a data-less turn was otherwise permanently poisoning the total)."""
     if not usage_view.get("present"):
         return dict(total)
     n_calls = total.get("n_calls", 0) + usage_view["n_calls"]
     input_tokens = total.get("input_tokens", 0) + usage_view["input_tokens"]
     output_tokens = total.get("output_tokens", 0) + usage_view["output_tokens"]
 
-    prev_cost = total.get("cost_usd", 0.0)
-    cost_known = total.get("cost_known", True)
+    billed_usd = total.get("billed_usd", 0.0)
+    billed_known = total.get("billed_known", True)
+    subscription_usd = total.get("subscription_usd", 0.0)
+    had_billed = total.get("had_billed", False)
+    had_subscription = total.get("had_subscription", False)
+
+    backend = usage_view.get("backend", "")
     this_cost = usage_view["cost_usd"]
-    if not cost_known or this_cost is None:
-        new_cost, cost_known = None, False
+    if backend == "cli":
+        # Subscription-equivalent: informational only, never a bill → a None cost is just 0.
+        had_subscription = True
+        subscription_usd = (subscription_usd or 0.0) + (this_cost or 0.0)
     else:
-        new_cost = (prev_cost or 0.0) + this_cost
+        # Metered (api/openai): real money, so keep the honest None-poisoning here.
+        had_billed = True
+        if not billed_known or this_cost is None:
+            billed_usd, billed_known = None, False
+        else:
+            billed_usd = (billed_usd or 0.0) + this_cost
+
     return {
         "n_calls": n_calls,
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
-        "cost_usd": new_cost,
-        "cost_known": cost_known,
+        "billed_usd": billed_usd,
+        "billed_known": billed_known,
+        "subscription_usd": subscription_usd,
+        "had_billed": had_billed,
+        "had_subscription": had_subscription,
+        # Back-compat: legacy keys mirror the billed bucket for any older reader (#61).
+        "cost_usd": billed_usd,
+        "cost_known": billed_known,
     }
 
 
 def shape_session_total(total: dict[str, Any]) -> str:
-    """One-line render of the running session total (tokens + cost) for the sidebar.
+    """One-line render of the running session total (tokens + cost) for the sidebar (#61, #67).
 
-    Cost reads 'n/a' once any turn was unpriceable (``cost_usd`` None) so the sidebar never shows a
-    misleadingly-low partial sum. Pure so the sidebar formatting is unit-tested without Streamlit."""
-    cost = total.get("cost_usd")
-    cost_str = f"${cost:.4f}" if cost is not None else "n/a"
-    return (
+    Cost is split into BILLED (real money, api/openai) vs SUBSCRIPTION-equivalent (cli, flat-rate —
+    not a bill), so a subscription-only session never reads a bare "cost $X" that looks like a charge:
+      - metered only     → ``… · cost $X.XX``   (or ``cost unknown`` once a metered turn was unpriced)
+      - subscription only → ``… · subscription — no per-request charge (~$Y equivalent)``
+      - mixed            → ``… · billed $X.XX · subscription ~$Y (not billed)``
+      - neither (no usage yet) → tokens only, no cost clause.
+    Pure so the sidebar formatting is unit-tested without Streamlit."""
+    prefix = (
         f"{total.get('n_calls', 0)} calls · "
-        f"{total.get('input_tokens', 0)} in / {total.get('output_tokens', 0)} out tokens · "
-        f"cost {cost_str}"
+        f"{total.get('input_tokens', 0)} in / {total.get('output_tokens', 0)} out tokens"
     )
+    had_billed = total.get("had_billed", False)
+    had_subscription = total.get("had_subscription", False)
+    billed = total.get("billed_usd")
+    billed_known = total.get("billed_known", True)
+    sub = total.get("subscription_usd") or 0.0
+
+    billed_str = f"${billed:.4f}" if (billed_known and billed is not None) else "unknown"
+    if had_billed and had_subscription:
+        return f"{prefix} · billed {billed_str} · subscription ~${sub:.4f} (not billed)"
+    if had_subscription:
+        return f"{prefix} · subscription — no per-request charge (~${sub:.4f} equivalent)"
+    if had_billed:
+        return f"{prefix} · cost {billed_str}"
+    return prefix
 
 
 def _normalize_model_entry(m: Any) -> dict[str, Any]:
@@ -453,6 +496,26 @@ def shape_backends(data: dict[str, Any] | None) -> dict[str, Any]:
         "active_backend": active.get("backend"),
         "active_model": active.get("model"),
     }
+
+
+def pending_switch(
+    selected: tuple[str | None, str | None], active: tuple[str | None, str | None]
+) -> str | None:
+    """Cue string when the sidebar's SELECTED {backend, model} differs from the server's ACTIVE one
+    (issue #67), or None when they match.
+
+    The selectbox holds a *pending* choice; the server keeps serving its active backend/model until
+    Apply POSTs /config. Without a signal a switch looks like it never registered (and usage/cost
+    then read against the wrong backend). Pure so the 'differs → warn / matches → clear' logic is
+    unit-tested; the Streamlit caption + primary-button styling around it stay untested glue."""
+    if tuple(selected) == tuple(active):
+        return None
+    sb, sm = selected
+    ab, am = active
+    return (
+        f"⚠ selected {sb}/{sm} — click Apply to switch "
+        f"(still running {ab}/{am})"
+    )
 
 
 def shape_health(health: dict[str, Any] | None) -> str | None:
@@ -605,7 +668,17 @@ def main() -> None:  # pragma: no cover — Streamlit glue, exercised manually, 
                 picked_id = ""
             override = st.text_input("…or model override (free text)", value="")
             model = override.strip() or picked_id
-            if st.button("Apply backend/model") and model:
+            # Selected-but-not-applied cue (#67): the selectbox holds a PENDING choice; the server
+            # keeps serving `active_*` until Apply. When they differ, warn and make Apply primary so
+            # a switch that "looks like it never registered" is visibly a click away; else a calm ✓.
+            active_pair = (backends_view["active_backend"], backends_view["active_model"])
+            cue = pending_switch((chosen_backend, model), active_pair)
+            if cue:
+                st.caption(cue)
+            else:
+                st.caption("✓ active")
+            apply_type = "primary" if cue else "secondary"
+            if st.button("Apply backend/model", type=apply_type) and model:
                 try:
                     result = call_post_json(
                         requests.post, f"{base_url}/config",
@@ -620,6 +693,9 @@ def main() -> None:  # pragma: no cover — Streamlit glue, exercised manually, 
         # --- Session cumulative usage total (#61). ---
         session_total: dict[str, Any] = st.session_state.setdefault(
             "usage_total", {"n_calls": 0, "input_tokens": 0, "output_tokens": 0,
+                            "billed_usd": 0.0, "billed_known": True,
+                            "subscription_usd": 0.0, "had_billed": False,
+                            "had_subscription": False,
                             "cost_usd": 0.0, "cost_known": True})
         st.subheader("Session usage")
         st.info(shape_session_total(session_total))
